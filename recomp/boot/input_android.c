@@ -78,12 +78,14 @@ static uint32_t key_bit(int32_t code) {
 /* ------------------------------------------------------------------------ */
 /* Touches */
 
-enum { ROLE_FREE, ROLE_NEW, ROLE_STICK, ROLE_BUTTON, ROLE_CAMERA, ROLE_USED };
+/* ROLE_BOOK: on the open Options book, a tap or a drag (its rows scrolled). */
+enum { ROLE_FREE, ROLE_NEW, ROLE_STICK, ROLE_BUTTON, ROLE_CAMERA, ROLE_USED, ROLE_BOOK };
 #define MAX_TOUCHES 10
 
 typedef struct {
     int id, role, gone; /* gone: lifted, still to be seen by the game */
     float x0, y0, x, y, lastX, lastY;
+    float vy; /* ROLE_BOOK's: how fast it's dragged, pixels a read */
     uint32_t bit; /* ROLE_BUTTON's */
     int64_t down; /* when it touched, in ms */
 } Touch;
@@ -254,6 +256,8 @@ static const Control kButtons[] = {
     {3.3f, 0.8f, 0.45f, HOST_PAD_HOME, "View"},
 };
 #define BUTTONS ((int)(sizeof(kButtons) / sizeof(kButtons[0])))
+/* A movie's Skip, where 2 is. */
+static const Control kSkip = {-1.7f, -1.9f, 0.85f, 0, "Skip"};
 
 static void place(const Control* c, int w, int h, float* x, float* y, float* r) {
     float u = h / 9.0f;
@@ -266,6 +270,8 @@ static void place(const Control* c, int w, int h, float* x, float* y, float* r) 
 /* Reading, on the game's thread */
 
 static int sControllerLast;
+static volatile int sMode; /* hle_touch_mode(), at the last read */
+static float sGlide;       /* the Options rows still gliding, pixels a read */
 static uint32_t sTouchHeld;            /* buttons held by touches */
 static float sStickX, sStickY;         /* the touch stick, -1 to 1, y up */
 static float sCamX, sCamY, sPtrX, sPtrY; /* dragged since the last read, in mouse pixels */
@@ -287,7 +293,23 @@ static void touches(int w, int h) {
             int open = menu_is_open();
             t->role = ROLE_CAMERA;
             if (g_settings.touch_controls) sControllerLast = 0;
-            if (open || !g_settings.touch_controls) {
+            if (!open && (sMode == HLE_TOUCH_TITLE || sMode == HLE_TOUCH_MESSAGE || sMode == HLE_TOUCH_CUTSCENE)) {
+                /* The controls are hidden: a touch anywhere is 2, to start
+                 * or read on (the save file screen's Options button aside),
+                 * with the controls on or off. */
+                if (options_touch((int)t->x0, (int)t->y0)) t->role = ROLE_USED;
+                else {
+                    t->role = ROLE_BUTTON;
+                    t->bit = HOST_PAD_2;
+                }
+            } else if (!open && sMode == HLE_TOUCH_MOVIE) {
+                place(&kSkip, w, h, &cx, &cy, &r);
+                if (hypotf(t->x0 - cx, t->y0 - cy) < r * 1.25f) hle_movie_skip();
+                t->role = ROLE_USED;
+            } else if (open) {
+                t->role = ROLE_BOOK; /* a tap once it's lifted, unless it's dragged */
+                t->bit = 0;
+            } else if (!g_settings.touch_controls) {
                 /* With the controls off, touches still work the Options
                  * tab and buttons (so they can be turned on again). */
                 options_touch((int)t->x0, (int)t->y0);
@@ -326,6 +348,19 @@ static void touches(int w, int h) {
         } else if (t->role == ROLE_BUTTON && (!t->gone || now_ms() - t->down < TAP_MS)) {
             held |= t->bit;
             if (t->gone) continue; /* held on, freed once TAP_MS is up */
+        } else if (t->role == ROLE_BOOK) {
+            /* Dragged a fiftieth of the screen's height, it scrolls with the
+             * finger, and is no tap; let go, the rows glide on and slow. */
+            sGlide = 0;
+            if (!t->bit && fabsf(t->y - t->y0) > h / 50.0f) {
+                t->bit = 1;
+                options_drag(t->y - t->y0);
+            } else if (t->bit) {
+                options_drag(t->y - t->lastY);
+                t->vy = t->vy * 0.5f + (t->y - t->lastY) * 0.5f;
+            }
+            if (t->gone && !t->bit) options_touch((int)t->x0, (int)t->y0);
+            if (t->gone && t->bit && fabsf(t->vy) > h / 400.0f) sGlide = t->vy;
         } else if (t->role == ROLE_CAMERA) {
             float k = drag_scale(w);
             sCamX += (t->x - t->lastX) * k;
@@ -336,6 +371,11 @@ static void touches(int w, int h) {
         t->lastX = t->x;
         t->lastY = t->y;
         if (t->gone) t->role = ROLE_FREE;
+    }
+    if (sGlide != 0) {
+        options_drag(sGlide);
+        sGlide *= 0.92f;
+        if (fabsf(sGlide) < 0.5f || !menu_is_open()) sGlide = 0;
     }
     sTouchHeld = held;
     sStickX = sx;
@@ -432,6 +472,7 @@ static int read_pad(int chan, uint32_t* held) {
     game_screen_size(&w, &h);
     pthread_mutex_lock(&sLock);
     controller_state(&buttons, &stick);
+    sMode = hle_touch_mode();
     touches(w, h);
     pthread_mutex_unlock(&sLock);
     options_controller(buttons, buttons | stick);
@@ -901,13 +942,25 @@ static void draw_knob(float sx, float sy) {
     disc(x + sx * r * 0.6f, y - sy * r * 0.6f, r * 0.42f, 0, 0xA0FFFFFFu);
 }
 
-static void draw_button(int b, int held) {
+static void draw_control(const Control* c, int held) {
     float x, y, r;
-    size_t len = strlen(kButtons[b].label);
-    place(&kButtons[b], sW, sH, &x, &y, &r);
+    size_t len = strlen(c->label);
+    place(c, sW, sH, &x, &y, &r);
     disc(x, y, r, 0, held ? 0x90FFFFFFu : 0x50000000u);
     disc(x, y, r, r * 0.08f, 0xA0FFFFFFu);
-    text(kButtons[b].label, x, y, len > 2 ? r * 0.55f : r * 1.1f, r * 1.7f, held ? 0xFF303030u : 0xFFFFFFFFu);
+    text(c->label, x, y, len > 2 ? r * 0.55f : r * 1.1f, r * 1.7f, held ? 0xFF303030u : 0xFFFFFFFFu);
+}
+
+static void draw_button(int b, int held) { draw_control(&kButtons[b], held); }
+
+/* The title's "Touch the screen", between the logo and its "Please Press",
+ * with a dark edge to read on the moving picture. */
+static void draw_title_hint(void) {
+    static const int kEdge[8][2] = {{-1, 0}, {1, 0}, {0, -1}, {0, 1}, {-1, -1}, {1, -1}, {-1, 1}, {1, 1}};
+    float size = sH * 0.05f, cx = sW / 2.0f, cy = sH * 0.71f, e = size * 0.06f + 1;
+    int i;
+    for (i = 0; i < 8; i++) text("Touch the screen", cx + kEdge[i][0] * e, cy + kEdge[i][1] * e, size, sW * 0.6f, 0xC0000000u);
+    text("Touch the screen", cx, cy, size, sW * 0.6f, 0xFFFFFFFFu);
 }
 
 /* A control's box (x, y, w, h), on the screen. */
@@ -987,40 +1040,77 @@ int menu_changed_part(int* r) {
     return 1;
 }
 
+/* sPx made w x h; 0 if it can't be. */
+static int sized(int w, int h) {
+    if (w != sW || h != sH || !sPx) {
+        free(sPx);
+        sPx = (uint32_t*)malloc((size_t)w * h * 4);
+        if (!sPx) return 0;
+        sW = w;
+        sH = h;
+    }
+    return 1;
+}
+
 const uint32_t* menu_draw(int w, int h) {
     static unsigned lastBase;
     static uint32_t drawnHeld;
-    static int drawnX, drawnY, drawn;
+    static int drawnX, drawnY, drawn, special;
     const uint32_t* opt = options_draw(w, h);
-    int show = g_settings.touch_controls && !menu_is_open() && !input_controller_last();
+    int touching = !menu_is_open() && !input_controller_last(), mode = sMode;
+    /* The controls while the game can be played or a Yes/No answered;
+     * hidden on the title, in the story's scenes and while a message waits
+     * to be read (a touch anywhere goes on), and a Skip in their place in
+     * a movie. */
+    int show = touching && g_settings.touch_controls && (mode == HLE_TOUCH_PLAY || mode == HLE_TOUCH_YES_NO);
+    int skip = touching && mode == HLE_TOUCH_MOVIE, hint = touching && mode == HLE_TOUCH_TITLE;
     unsigned base = 2166136261u;
     /* What's under the controls, and where: all of it redrawn only when
      * that changes. Held buttons and the stick (in eighths) redraw only
      * their own boxes, which the device then copies alone: the whole of a
      * phone's screen, drawn and uploaded on every move of the stick, made
      * the frame rate stutter. */
-    unsigned parts[5] = {(unsigned)show, opt ? options_draws() : ~0u, (unsigned)w, (unsigned)h,
+    unsigned parts[5] = {(unsigned)(show | skip << 1 | hint << 2), opt ? options_draws() : ~0u, (unsigned)w, (unsigned)h,
                          (unsigned)hle_font_metrics(&(int){0}, &(int){0}, &(int){0})};
     int i, sx = (int)(sStickX * 8), sy = (int)(sStickY * 8);
     uint32_t held = sTouchHeld;
     for (i = 0; i < 5; i++) base = (base ^ parts[i]) * 16777619u;
-    if (!show) {
-        if (base != lastBase || drawn) {
-            sGeneration++;
+    if (skip || hint) {
+        /* Drawn whole, once each time it changes. */
+        if (base != lastBase || !special) {
+            if (!sized(w, h)) return opt;
+            if (opt) memcpy(sPx, opt, (size_t)w * h * 4);
+            else memset(sPx, 0, (size_t)w * h * 4);
+            if (skip) draw_control(&kSkip, 0);
+            else draw_title_hint();
             sPartOnly = 0;
+            sGeneration++;
         }
+        lastBase = base;
+        drawn = 0; /* (the controls, next, drawn whole) */
+        special = 1;
+        return sPx;
+    }
+    special = 0;
+    if (!show) {
+        static unsigned lastDraws, lastRest;
+        /* All but the Options image's drawing. */
+        unsigned rest = (unsigned)w * 31u + (unsigned)h * 7u + parts[0] * 3u + parts[4];
+        if (base != lastBase || drawn) {
+            /* The Options rows scrolled, nothing else: only their part
+             * copied. */
+            sPartOnly = !drawn && opt && rest == lastRest && options_draws() == lastDraws + 1 &&
+                        options_changed_part(sPart);
+            sGeneration++;
+        }
+        lastDraws = opt ? options_draws() : ~0u;
+        lastRest = rest;
         lastBase = base;
         drawn = 0;
         return opt;
     }
     if (base != lastBase || !sPx || !drawn) {
-        if (w != sW || h != sH || !sPx) {
-            free(sPx);
-            sPx = (uint32_t*)malloc((size_t)w * h * 4);
-            if (!sPx) return opt;
-            sW = w;
-            sH = h;
-        }
+        if (!sized(w, h)) return opt;
         if (opt) memcpy(sPx, opt, (size_t)w * h * 4);
         else memset(sPx, 0, (size_t)w * h * 4);
         draw_stick_base();

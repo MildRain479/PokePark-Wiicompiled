@@ -237,6 +237,9 @@ static const char* const kText[][LANGUAGES] = {
     {"Friends here", "ここの　ともだち", "Amis ici", "Freunde hier", "Amici qui", "Amigos aquí"},
     /* The touch controls' buttons (input_android.c) */
     {"View", "みる", "Vue", "Ansicht", "Visuale", "Vista"},
+    /* A movie's Skip, and the title's, for touch alone */
+    {"Skip", "スキップ", "Passer", "Weiter", "Salta", "Saltar"},
+    {"Touch the screen", "がめんに　タッチ", "Touchez l'écran", "Bildschirm berühren", "Tocca lo schermo", "Toca la pantalla"},
 };
 
 const char* tr(const char* english) {

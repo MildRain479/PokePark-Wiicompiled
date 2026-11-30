@@ -82,3 +82,10 @@ extern int (*g_host_motion_text)(int* handheld);
  * in this order), for text written in it (hle_text.c). */
 enum { HOST_TEXT_EN, HOST_TEXT_JP, HOST_TEXT_FR, HOST_TEXT_DE, HOST_TEXT_IT, HOST_TEXT_ES, HOST_TEXTS };
 extern int (*g_host_text_language)(void);
+/* What the game shows, for the touch controls (hle_touch_state.c's
+ * hle_touch_mode): a movie that can be skipped (hle_movie_skip), the
+ * title screen, a message waiting to be read, a Yes/No to answer, a
+ * cutscene, or the game itself. */
+enum { HLE_TOUCH_PLAY, HLE_TOUCH_MOVIE, HLE_TOUCH_TITLE, HLE_TOUCH_MESSAGE, HLE_TOUCH_YES_NO, HLE_TOUCH_CUTSCENE };
+int hle_touch_mode(void);
+void hle_movie_skip(void);

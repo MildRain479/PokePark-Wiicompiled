@@ -125,3 +125,4 @@
 0x8012A7F0 fn_8012A7F0  # hle_menu_input.c: the menus' reading of the remote; the status put back after
 0x80034D50 fn_80034D50  # hle_menu_input.c: GetPadState, whether Pikachu is reading the pad
 0x80170910 fn_80170910  # hle_menu_input.c: RunPause, the menus' buttons in it while the Pad is up
+0x80116210 fn_80116210  # hle_touch_state.c: a menu part put on the list updated each frame

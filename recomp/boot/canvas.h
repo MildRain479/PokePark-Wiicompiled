@@ -44,12 +44,15 @@ static float Y(float y) { return sOffY + y * sScale; }
 
 static uint32_t* sPx;
 static int sW, sH;
+/* Image rows from sClipY0 up to sClipY1 alone are drawn on (sClipY1 0: all). */
+static int sClipY0, sClipY1;
 
 static void blend(uint32_t* d, uint32_t c, float alpha) {
     float sa = (c >> 24) / 255.0f * alpha, da = (*d >> 24) / 255.0f, oa = sa + da * (1 - sa);
     int k;
     uint32_t out;
     if (sa <= 0) return;
+    if (sClipY1 && (d < sPx + (size_t)sClipY0 * sW || d >= sPx + (size_t)sClipY1 * sW)) return;
     out = (uint32_t)(oa * 255 + 0.5f) << 24;
     for (k = 0; k < 24; k += 8) {
         float sc = (float)(c >> k & 255), dc = (float)(*d >> k & 255);

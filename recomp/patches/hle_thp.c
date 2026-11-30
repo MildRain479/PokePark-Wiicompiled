@@ -309,9 +309,15 @@ static void check(ppc_t* c, uint32_t file, uint32_t ty, uint32_t tu, uint32_t tv
     free(mine);
 }
 
+static uint64_t sDecoded; /* when a frame was last decoded, on the time base */
+
+/* Whether a movie is playing: a frame decoded in the last quarter second. */
+int hle_movie_playing(void) { return sDecoded && ppc_timebase() - sDecoded < PPC_TB_HZ / 4; }
+
 /* s32 THPVideoDecode(void* file, void* tileY, void* tileU, void* tileV, void* work) */
 void f_8028B590(ppc_t* c) {
     uint32_t file = c->r[3], ty = c->r[4], tu = c->r[5], tv = c->r[6];
+    sDecoded = ppc_timebase();
     if (mode() == 1) {
         f_8028B590_orig(c);
         return;

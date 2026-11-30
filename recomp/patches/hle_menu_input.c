@@ -43,6 +43,7 @@ static uint32_t sHold, sTrig, sRelease;
 static uint32_t sPatched, sSaved[3]; /* the status changed, and what it said */
 static int sDepth;                   /* readers under way (they nest: the Pad's pages run in the pause) */
 static uint64_t sPikachuRead;        /* when, on the time base */
+static uint64_t sMenuRead;           /* when a menu last read the remote */
 
 static int log_on(void) {
     static int log = -1;
@@ -57,6 +58,12 @@ static int log_on(void) {
  * park, no menu up (talking included). */
 static int pikachu_reading(void) { return sPikachuRead && ppc_timebase() - sPikachuRead < PPC_TB_HZ / 10; }
 
+int hle_pikachu_reading(void) { return pikachu_reading(); }
+
+/* Whether a menu (the title, the save files, talking, the Pad) has read the
+ * remote in the last tenth of a second. */
+int hle_menu_reading(void) { return sMenuRead && ppc_timebase() - sMenuRead < PPC_TB_HZ / 10; }
+
 /* s32 KPADiRead(s32 chan, KPADStatus* samples, u32 length, ...): a frame's
  * reading. */
 void f_80254310(ppc_t* c) {
@@ -64,6 +71,7 @@ void f_80254310(ppc_t* c) {
     uint32_t samples = c->r[4];
     f_80254310_orig(c);
     if (chan == 0) {
+        hle_touch_state_frame();
         uint32_t hold = hle_wpad_menu_buttons();
         if (log_on() && hold != sHold)
             fprintf(stderr, "menu buttons: %04X (the park's: %04X)\n", hold, LD32(samples) & 0xFFFF);
@@ -95,6 +103,7 @@ void f_80034D60(ppc_t* c) {
         off = e && *e == '0';
     }
     f_80034D60_orig(c);
+    if (back == MENU_READ_RETURN) sMenuRead = ppc_timebase();
     menus = back == MENU_READ_RETURN ||
             ((back == PAUSE_READ_RETURN || back == PAUSE2_READ_RETURN) && !pikachu_reading());
     if (!off && menus && sDepth && chan == 0 && c->r[3] && !sPatched) {

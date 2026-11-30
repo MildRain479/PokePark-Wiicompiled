@@ -314,12 +314,19 @@ static void setting_text(int which, char* out, size_t n) {
 
 enum { CAPTURE_NONE, CAPTURE_KEY, CAPTURE_PAD };
 #define VISIBLE_ROWS 8
+#define ROWS_TOP 140.0f /* the list of rows, in the picture's units */
+#define ROW_PITCH 72.0f
+#define ROW_HEIGHT 60.0f
+#define ROWS_BOTTOM (ROWS_TOP + VISIBLE_ROWS * ROW_PITCH - (ROW_PITCH - ROW_HEIGHT))
 
 static volatile int sOpen;
 /* What it was opened from: the Pad, or the save file screen. */
 enum { FROM_PAD, FROM_FILES };
 static int sFrom;
-static int sSection, sOnRows, sRow, sSlot, sTop, sCapture;
+static int sSection, sOnRows, sRow, sSlot, sCapture;
+/* How far the rows are scrolled, in the picture's units: by whole rows
+ * with the keys and buttons, smoothly by touch. */
+static float sScroll;
 static volatile unsigned sChanges; /* what's drawn is redrawn when this changes */
 
 int options_is_open(void) { return sOpen; }
@@ -343,7 +350,7 @@ static void set_open(int open);
 
 static void open_from(int from) {
     sFrom = from;
-    if (sRow >= row_count(sSection)) sRow = sTop = 0; /* (the import row, shown only from the files) */
+    if (sRow >= row_count(sSection)) sRow = 0, sScroll = 0; /* (the import row, shown only from the files) */
     set_open(1);
 }
 
@@ -363,14 +370,30 @@ static void file_button(void) {
 }
 
 static void show_row(void) {
-    if (sRow < sTop) sTop = sRow;
-    if (sRow >= sTop + VISIBLE_ROWS) sTop = sRow - VISIBLE_ROWS + 1;
+    if (sRow * ROW_PITCH < sScroll) sScroll = sRow * ROW_PITCH;
+    if (sRow * ROW_PITCH + ROW_HEIGHT > sScroll + (ROWS_BOTTOM - ROWS_TOP))
+        sScroll = sRow * ROW_PITCH + ROW_HEIGHT - (ROWS_BOTTOM - ROWS_TOP);
+}
+
+/* How far the rows can be scrolled. */
+static float most_scroll(void) {
+    int n = row_count(sSection);
+    return n > VISIBLE_ROWS ? (n - VISIBLE_ROWS) * ROW_PITCH : 0;
+}
+
+/* The rows scrolled by d (down the list, in the picture's units). The
+ * chosen row can be scrolled out of sight: the keys bring it back
+ * (show_row). Only the list is drawn again (options_draw). */
+static void scroll_by(float d) {
+    float s = sScroll + d, most = most_scroll();
+    sScroll = s < 0 ? 0 : s > most ? most : s;
 }
 
 static void up_down(int d) {
     if (!sOnRows) {
         sSection = (sSection + d + sections()) % sections();
-        sRow = sTop = sSlot = 0;
+        sRow = sSlot = 0;
+        sScroll = 0;
     } else {
         sRow = (sRow + d + row_count(sSection)) % row_count(sSection);
         show_row();
@@ -580,15 +603,22 @@ static int section_place(int i, Rect* button, Rect* pocket) {
     return n <= 4 ? i : i == 0 ? 0 : i == n - 1 ? 3 : 1;
 }
 static const Rect kPage = {845, 40, 1325, 765};           /* the right page's writing */
-#define ROWS_TOP 140.0f
-#define ROW_PITCH 72.0f
-#define ROW_HEIGHT 60.0f
+#define SETTING_X 1190.0f /* where a setting's value is centred */
 #define BAR_TOP 771.0f /* the game's button bar, left clear */
 #define BAR_BOTTOM 859.0f
 
-static Rect row_rect(int visible) {
-    Rect r = {kPage.x0, ROWS_TOP + visible * ROW_PITCH, kPage.x1, ROWS_TOP + visible * ROW_PITCH + ROW_HEIGHT};
+/* Row i's bar, where it's scrolled to. */
+static Rect row_rect(int i) {
+    float y = ROWS_TOP + i * ROW_PITCH - sScroll;
+    Rect r = {kPage.x0, y, kPage.x1, y + ROW_HEIGHT};
     return r;
+}
+
+/* The rows to draw or touch: those at least partly in the list. */
+static int first_row(void) { return (int)(sScroll / ROW_PITCH); }
+static int end_row(void) {
+    int n = row_count(sSection), end = (int)ceilf((sScroll + ROWS_BOTTOM - ROWS_TOP) / ROW_PITCH);
+    return end < n ? end : n;
 }
 
 /* Where a binding row's slot k is centred. */
@@ -700,13 +730,75 @@ static void draw_pages(void) {
     draw_text("Options", 450, 104, 54, ALIGN_CENTRE, BROWN, 0, 0, 1, 360);
 }
 
-static void draw_book(void) {
-    static const Rect kBlue[4] = {{8, 10, 120, 69}, {9, 90, 119, 145}, {8, 10, 120, 69}, {8, 170, 120, 229}};
+/* Row i's bar and what's on it, at row_rect(i). */
+static void draw_row(int i) {
     static const Rect kArrow = {3, 8, 28, 54};
-    int i, n = row_count(sSection), aw, ah;
+    int aw, ah;
     const uint32_t* arrow = hle_pause_image("PmArrowheadMat", "PmArrowheadMatAlp", &aw, &ah);
     char buf[160];
+    Row r = row_at(sSection, i);
+    Rect bar = row_rect(i);
+    float my = (bar.y0 + bar.y1) / 2;
+    int chosen = sOnRows && i == sRow;
+    draw_box(bar, 10, chosen ? 0xE0FFC070u : 0xB6CCBB99u);
+    draw_text(r.label, bar.x0 + 14, my + 2, r.kind == ROW_BINDING ? 40 : 42, ALIGN_LEFT, GREEN, CREAM, 2.0f, 1,
+              r.kind == ROW_SETTING ? 215 : 210);
+    if (r.kind == ROW_SETTING) {
+        float cx = 1190;
+        setting_text(r.which, buf, sizeof(buf));
+        draw_text(buf, cx, my + 2, 40, ALIGN_CENTRE, INK, 0, 0, 1, 170);
+        if (chosen) {
+            Rect l = {cx - 112, my - 16, cx - 96, my + 16}, rr = {cx + 96, my - 16, cx + 112, my + 16};
+            draw_image(arrow, aw, ah, kArrow, l, 0xFFFFFF, 0);
+            draw_image(arrow, aw, ah, kArrow, rr, 0xFFFFFF, 1);
+        }
+    } else if (r.kind == ROW_CLOSE) {
+        if (close_armed()) draw_text("Again to close", 1190, my + 2, 34, ALIGN_CENTRE, WAIT, 0, 0, 1, 230);
+    } else if (r.kind == ROW_IMPORT) {
+        if (sImportResult && sImportShown == sChanges)
+            draw_text(sImportResult, 1190, my + 2, 34, ALIGN_CENTRE, WAIT, 0, 0, 1, 230);
+    } else if (r.kind == ROW_EXPORT) {
+        if (sExportResult && sExportShown == sChanges)
+            draw_text(sExportResult, 1190, my + 2, 34, ALIGN_CENTRE, WAIT, 0, 0, 1, 230);
+    } else if (r.kind == ROW_LANGPACK) {
+        langpack_text(buf, sizeof(buf));
+        draw_text(buf, 1190, my + 2, 34, ALIGN_CENTRE, langpack_state(NULL, NULL) == LANGPACK_IDLE ? INK : WAIT, 0,
+                  0, 1, 230);
+    } else if (r.kind == ROW_BINDING) {
+        int k;
+        for (k = 0; k < BIND_SLOTS; k++) {
+            float cx = slot_x(k);
+            int none;
+            if (chosen && k == sSlot) {
+                Rect b = {cx - 58, bar.y0 + 7, cx + 58, bar.y1 - 7};
+                draw_box(b, 8, 0xE6FFFFFFu);
+            }
+            if (chosen && k == sSlot && sCapture != CAPTURE_NONE) {
+                draw_text(sCapture == CAPTURE_KEY ? "Press a key" : "Press a button", cx, my + 2, 30, ALIGN_CENTRE,
+                          WAIT, 0, 0, 1, 112);
+                continue;
+            }
+            if (sSection == SEC_CONTROLLER) {
+                snprintf(buf, sizeof(buf), "%s", settings_pad_label(g_settings.pad[r.which][k]));
+            } else {
+                settings_key_name(g_settings.key[r.which][k], buf, sizeof(buf));
+            }
+            none = !strcmp(buf, "-");
+            draw_text(buf, cx, my + 2, 34, ALIGN_CENTRE, none ? 0xFF9A8A70u : INK, 0, 0, !none, 112);
+        }
+    }
+}
 
+/* The marks for more rows above and below. */
+static void draw_marks(void) {
+    if (sScroll > 0.5f) draw_triangle((kPage.x0 + kPage.x1) / 2, ROWS_TOP - 8, 9, 1, PURPLE);
+    if (sScroll < most_scroll() - 0.5f) draw_triangle((kPage.x0 + kPage.x1) / 2, ROWS_TOP + VISIBLE_ROWS * ROW_PITCH - 4, 9, -1, PURPLE);
+}
+
+/* The book without its rows (draw_list puts them on). */
+static void draw_book(void) {
+    static const Rect kBlue[4] = {{8, 10, 120, 69}, {9, 90, 119, 145}, {8, 10, 120, 69}, {8, 170, 120, 229}};
+    int i;
 
     /* The sections, as the Pad's buttons: each in its pocket, the chosen
      * one orange. */
@@ -731,62 +823,6 @@ static void draw_book(void) {
         draw_text("Slot 1", slot_x(0), 124, 24, ALIGN_CENTRE, 0xFF8A7458u, 0, 0, 0, 116);
         draw_text("Slot 2", slot_x(1), 124, 24, ALIGN_CENTRE, 0xFF8A7458u, 0, 0, 0, 116);
     }
-    for (i = sTop; i < n && i < sTop + VISIBLE_ROWS; i++) {
-        Row r = row_at(sSection, i);
-        Rect bar = row_rect(i - sTop);
-        float my = (bar.y0 + bar.y1) / 2;
-        int chosen = sOnRows && i == sRow;
-        draw_box(bar, 10, chosen ? 0xE0FFC070u : 0xB6CCBB99u);
-        draw_text(r.label, bar.x0 + 14, my + 2, r.kind == ROW_BINDING ? 40 : 42, ALIGN_LEFT, GREEN, CREAM, 2.0f, 1,
-                  r.kind == ROW_SETTING ? 215 : 210);
-        if (r.kind == ROW_SETTING) {
-            float cx = 1190;
-            setting_text(r.which, buf, sizeof(buf));
-            draw_text(buf, cx, my + 2, 40, ALIGN_CENTRE, INK, 0, 0, 1, 170);
-            if (chosen) {
-                Rect l = {cx - 112, my - 16, cx - 96, my + 16}, rr = {cx + 96, my - 16, cx + 112, my + 16};
-                draw_image(arrow, aw, ah, kArrow, l, 0xFFFFFF, 0);
-                draw_image(arrow, aw, ah, kArrow, rr, 0xFFFFFF, 1);
-            }
-        } else if (r.kind == ROW_CLOSE) {
-            if (close_armed()) draw_text("Again to close", 1190, my + 2, 34, ALIGN_CENTRE, WAIT, 0, 0, 1, 230);
-        } else if (r.kind == ROW_IMPORT) {
-            if (sImportResult && sImportShown == sChanges)
-                draw_text(sImportResult, 1190, my + 2, 34, ALIGN_CENTRE, WAIT, 0, 0, 1, 230);
-        } else if (r.kind == ROW_EXPORT) {
-            if (sExportResult && sExportShown == sChanges)
-                draw_text(sExportResult, 1190, my + 2, 34, ALIGN_CENTRE, WAIT, 0, 0, 1, 230);
-        } else if (r.kind == ROW_LANGPACK) {
-            langpack_text(buf, sizeof(buf));
-            draw_text(buf, 1190, my + 2, 34, ALIGN_CENTRE, langpack_state(NULL, NULL) == LANGPACK_IDLE ? INK : WAIT, 0,
-                      0, 1, 230);
-        } else if (r.kind == ROW_BINDING) {
-            int k;
-            for (k = 0; k < BIND_SLOTS; k++) {
-                float cx = slot_x(k);
-                int none;
-                if (chosen && k == sSlot) {
-                    Rect b = {cx - 58, bar.y0 + 7, cx + 58, bar.y1 - 7};
-                    draw_box(b, 8, 0xE6FFFFFFu);
-                }
-                if (chosen && k == sSlot && sCapture != CAPTURE_NONE) {
-                    draw_text(sCapture == CAPTURE_KEY ? "Press a key" : "Press a button", cx, my + 2, 30, ALIGN_CENTRE,
-                              WAIT, 0, 0, 1, 112);
-                    continue;
-                }
-                if (sSection == SEC_CONTROLLER) {
-                    snprintf(buf, sizeof(buf), "%s", settings_pad_label(g_settings.pad[r.which][k]));
-                } else {
-                    settings_key_name(g_settings.key[r.which][k], buf, sizeof(buf));
-                }
-                none = !strcmp(buf, "-");
-                draw_text(buf, cx, my + 2, 34, ALIGN_CENTRE, none ? 0xFF9A8A70u : INK, 0, 0, !none, 112);
-            }
-        }
-    }
-    /* More above or below. */
-    if (sTop > 0) draw_triangle((kPage.x0 + kPage.x1) / 2, ROWS_TOP - 8, 9, 1, PURPLE);
-    if (sTop + VISIBLE_ROWS < n) draw_triangle((kPage.x0 + kPage.x1) / 2, ROWS_TOP + VISIBLE_ROWS * ROW_PITCH - 4, 9, -1, PURPLE);
     /* What the keys do here, when it's not plain. */
     if (sOnRows && row_at(sSection, sRow).kind == ROW_SETTING && row_at(sSection, sRow).which == SET_UPDATES &&
         update_state() == UPDATE_NEWER) {
@@ -811,11 +847,96 @@ static void draw_book(void) {
 
 static unsigned sDraws; /* times the image was drawn again */
 
+/* The rows, each drawn once into an image of its own and kept until
+ * anything changes (sChanges), and the book under them (sBase): scrolling
+ * copies the list's part of the book back and lays the rows that show on
+ * it, where drawing it all again took a phone a tenth of a second. */
+#define MAX_ROWS 64
+static uint32_t* sRowImg[MAX_ROWS];
+static unsigned sRowDrawn[MAX_ROWS]; /* sChanges + 1 when drawn, 0 never */
+static int sRowX, sRowW, sRowH;       /* where they go across, and their size, in pixels */
+static uint32_t* sBase;
+static int sPart[4];      /* the list's part of the picture, (x, y, w, h) */
+static unsigned sPartDraw; /* the draw (sDraws) that changed only that, or ~0u */
+
+int options_changed_part(int* r) {
+    if (sPartDraw != sDraws) return 0;
+    memcpy(r, sPart, sizeof(sPart));
+    return 1;
+}
+
+static void forget_rows(void) {
+    int i;
+    for (i = 0; i < MAX_ROWS; i++) sRowDrawn[i] = 0;
+}
+
+/* Row i's image, drawn if it isn't yet. */
+static const uint32_t* row_image(int i) {
+    uint32_t* px = sPx;
+    int w = sW, h = sH;
+    float offX = sOffX, offY = sOffY, scroll = sScroll;
+    if (i >= MAX_ROWS) return NULL;
+    if (sRowDrawn[i] == sChanges + 1) return sRowImg[i];
+    if (!sRowImg[i]) sRowImg[i] = (uint32_t*)malloc((size_t)sRowW * sRowH * 4);
+    if (!sRowImg[i]) return NULL;
+    memset(sRowImg[i], 0, (size_t)sRowW * sRowH * 4);
+    /* Drawn as everything is, into the row's own image: its top-left
+     * where the bar's is. */
+    sPx = sRowImg[i];
+    sW = sRowW;
+    sH = sRowH;
+    sScroll = 0;
+    sOffX = offX - sRowX;
+    sOffY = -(ROWS_TOP + i * ROW_PITCH) * sScale + 1;
+    sClipY0 = sClipY1 = 0;
+    draw_row(i);
+    sPx = px;
+    sW = w;
+    sH = h;
+    sOffX = offX;
+    sOffY = offY;
+    sScroll = scroll;
+    sRowDrawn[i] = sChanges + 1;
+    return sRowImg[i];
+}
+
+/* The list's part of the picture, from the book, with the rows that show
+ * where they're scrolled to and the marks for more. */
+static void draw_list(void) {
+    int y0 = (int)Y(ROWS_TOP - 20), y1 = (int)ceilf(Y(ROWS_BOTTOM + 20));
+    int clip0 = (int)Y(ROWS_TOP - 4), clip1 = (int)ceilf(Y(ROWS_BOTTOM + 4)), i, y, x;
+    y0 = y0 < 0 ? 0 : y0;
+    y1 = y1 > sH ? sH : y1;
+    clip0 = clip0 < 0 ? 0 : clip0;
+    clip1 = clip1 > sH ? sH : clip1;
+    for (y = y0; y < y1; y++) memcpy(sPx + (size_t)y * sW + sRowX, sBase + (size_t)y * sW + sRowX, (size_t)sRowW * 4);
+    sPart[0] = sRowX, sPart[1] = y0, sPart[2] = sRowW, sPart[3] = y1 > y0 ? y1 - y0 : 0;
+    for (i = first_row(); i < end_row(); i++) {
+        const uint32_t* img = row_image(i);
+        int top = (int)floorf(Y(ROWS_TOP + i * ROW_PITCH - sScroll)) - 1;
+        if (!img) continue;
+        for (y = 0; y < sRowH; y++) {
+            int sy = top + y;
+            const uint32_t* s = img + (size_t)y * sRowW;
+            uint32_t* d;
+            if (sy < clip0 || sy >= clip1) continue;
+            d = sPx + (size_t)sy * sW + sRowX;
+            for (x = 0; x < sRowW; x++) {
+                uint32_t c = s[x];
+                if (c >> 24 == 0xFF) d[x] = c;
+                else if (c >> 24) blend(&d[x], c, 1.0f);
+            }
+        }
+    }
+    draw_marks();
+}
+
 unsigned options_draws(void) { return sDraws; }
 
 const uint32_t* options_draw(int w, int h) {
     static unsigned drawn = ~0u;
     static int drawnW, drawnH, drawnWhat, drawnUpdate, cw;
+    static float drawnScroll;
     int what = sOpen ? 2 : hle_pause_main_page() ? 1 : hle_file_select_shown() ? 3 : hle_password_screen_shown() ? 4 : 0;
     int y;
     if (sOpen && shown(sFrom)) sGrace = 0;
@@ -828,8 +949,17 @@ const uint32_t* options_draw(int w, int h) {
         !hle_pause_image("PmPocketbookL01", NULL, &cw, &cw))
         return NULL;
     /* (The update check's answer comes in by itself.) */
-    if (what == drawnWhat && drawn == sChanges && w == drawnW && h == drawnH && drawnUpdate == update_state() && sPx)
+    if (what == drawnWhat && drawn == sChanges && w == drawnW && h == drawnH && drawnUpdate == update_state() && sPx) {
+        /* Only scrolled: the list alone. */
+        if (what == 2 && sScroll != drawnScroll && sBase) {
+            drawnScroll = sScroll;
+            sDraws++;
+            draw_list();
+            sPartDraw = sDraws;
+        }
         return sPx;
+    }
+    drawnScroll = sScroll;
     if (w != sW || h != sH || !sPx) {
         free(sPx);
         sPx = (uint32_t*)malloc((size_t)w * h * 4);
@@ -875,6 +1005,33 @@ const uint32_t* options_draw(int w, int h) {
     for (y = (int)Y(BAR_TOP); y < (int)ceilf(Y(BAR_BOTTOM)) && y < h; y++) {
         if (y >= 0) memset(sPx + (size_t)y * w, 0, (size_t)w * 4);
     }
+    /* The book kept, and the rows, drawn for this size, on it. */
+    {
+        static int baseW, baseH;
+        int rowX = (int)floorf(X(kPage.x0)) - 2, rowW = (int)ceilf(X(kPage.x1)) + 2 - rowX;
+        int rowH = (int)ceilf(ROW_HEIGHT * sScale) + 3, i;
+        if (!sBase || baseW != w || baseH != h) {
+            free(sBase);
+            sBase = (uint32_t*)malloc((size_t)w * h * 4);
+            baseW = w;
+            baseH = h;
+        }
+        sPartDraw = ~0u;
+        if (rowX + rowW > w) rowW = w - rowX;
+        if (rowX != sRowX || rowW != sRowW || rowH != sRowH) {
+            for (i = 0; i < MAX_ROWS; i++) {
+                free(sRowImg[i]);
+                sRowImg[i] = NULL;
+            }
+            sRowX = rowX;
+            sRowW = rowW;
+            sRowH = rowH;
+        }
+        forget_rows();
+        if (!sBase) return sPx;
+        memcpy(sBase, sPx, (size_t)w * h * 4);
+        draw_list();
+    }
     return sPx;
 }
 
@@ -917,19 +1074,39 @@ static int click(int mx, int my) {
         if (in(at, x, y)) {
             sSection = i;
             sOnRows = 0;
-            sRow = sTop = sSlot = 0;
+            sRow = sSlot = 0;
+            sScroll = 0;
             changed();
             return 1;
         }
     }
-    for (i = 0; i < VISIBLE_ROWS && sTop + i < row_count(sSection); i++) {
+    {
+        /* The marks for more above and below: a row up or down. */
+        float mid = (kPage.x0 + kPage.x1) / 2, bottom = ROWS_TOP + VISIBLE_ROWS * ROW_PITCH;
+        Rect up = {mid - 70, ROWS_TOP - 40, mid + 70, ROWS_TOP}, down = {mid - 70, bottom - 12, mid + 70, bottom + 30};
+        if (sScroll > 0.5f && in(up, x, y)) {
+            scroll_by(-ROW_PITCH);
+            return 1;
+        }
+        if (sScroll < most_scroll() - 0.5f && in(down, x, y)) {
+            scroll_by(ROW_PITCH);
+            return 1;
+        }
+    }
+    for (i = first_row(); i < end_row(); i++) {
         Rect r = row_rect(i);
         Row row;
-        if (!in(r, x, y)) continue;
-        row = row_at(sSection, sTop + i);
+        if (!in(r, x, y) || y < ROWS_TOP - 4 || y > ROWS_BOTTOM + 4) continue;
+        row = row_at(sSection, i);
+        /* The chosen setting's arrows, either side of its value. */
+        if (sOnRows && sRow == i && row.kind == ROW_SETTING && (x < SETTING_X - 80 || x > SETTING_X + 80) &&
+            x > SETTING_X - 170) {
+            left_right(x < SETTING_X ? -1 : 1);
+            return 1;
+        }
         sOnRows = 1;
-        if (sRow != sTop + i || row.kind == ROW_BINDING) {
-            sRow = sTop + i;
+        if (sRow != i || row.kind == ROW_BINDING) {
+            sRow = i;
             if (row.kind == ROW_BINDING) {
                 sSlot = x >= (slot_x(0) + slot_x(1)) / 2;
                 sCapture = sSection == SEC_CONTROLLER ? CAPTURE_PAD : CAPTURE_KEY;
@@ -1003,6 +1180,10 @@ int options_window_message(unsigned msg, uintptr_t wp, intptr_t lp) {
 /* A tap at window pixel (x, y): on the tab or the save file screen's
  * button, it opens; open, it works as a click. Returns 1 if it was on
  * something. */
+void options_drag(float dy) {
+    if (sOpen && sScale > 0) scroll_by(-dy / sScale);
+}
+
 int options_touch(int x, int y) {
     float rx, ry;
     if (sScale <= 0) return sOpen;

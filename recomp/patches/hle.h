@@ -37,6 +37,17 @@ uint32_t hle_wpad_held(void);
 /* The remote's buttons (WPAD_*) as the game's menus have them bound
  * (g_host_menu_read), at the last read; hle_menu_input.c. */
 uint32_t hle_wpad_menu_buttons(void);
+/* hle_touch_state.c: each frame, what the game shows for the touch
+ * controls, and what that is (HLE_TOUCH_*). */
+void hle_touch_state_frame(void);
+int hle_touch_mode(void);
+int hle_movie_playing(void);   /* hle_thp.c */
+int hle_movie_loops(void);     /* hle_game.c */
+void hle_movie_skip(void);
+int hle_scene(void);           /* hle_game.c: the scene, as the scene table indexes it */
+uint32_t hle_camera_kind(void); /* hle_camera.c: the camera in use's vtable */
+int hle_pikachu_reading(void); /* hle_menu_input.c */
+int hle_menu_reading(void);
 
 /* Whether the console is set up for a 16:9 TV (the aspect ratio setting,
  * or RECOMP_WIDESCREEN: 1, 0 for 4:3). The game then draws 16:9 pictures squeezed into its

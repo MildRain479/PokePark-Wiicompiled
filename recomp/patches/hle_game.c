@@ -39,6 +39,8 @@ void f_801741F0(ppc_t* c) {
 }
 
 /* Whether the scene is a minigame (an attraction). */
+int hle_scene(void) { return sScene; }
+
 int hle_in_minigame(void) { return sScene == SCENE_ATTRACTION; }
 
 /* Whether the text shown is about a minigame: in one, or in its lobby. */
@@ -223,15 +225,23 @@ void hle_set_frame_rate(int fps) {
  * then poll its state (syscall 5: 2 while playing, 3 once finished)
  * before closing it. Holding + for half a second reports a movie that
  * doesn't loop as finished, which skips it (no sooner than about a second
- * in); RECOMP_SKIP_MOVIES=1 does that by itself, which skips the 56 s
+ * in), and so does the touch controls' Skip (hle_movie_skip);
+ * RECOMP_SKIP_MOVIES=1 does that by itself, which skips the 56 s
  * opening for testing. The looping title background plays as usual.
  * (Reporting it finished at once closed the player while it was still
  * starting, and the game then waited forever.) */
 enum { THP_SYS_OPEN = 0, THP_SYS_STATE = 5, THP_PLAYING = 2, THP_FINISHED = 3 };
 #define SKIP_AFTER_POLLS 60
 #define SKIP_HOLD (PPC_TB_HZ / 2) /* + held this long skips a movie */
-static int sMovieLoops, sMoviePolls;
+static int sMovieLoops, sMoviePolls, sSkipWanted;
 static uint64_t sPlusSince; /* when + was pressed, 0 if it isn't held */
+
+/* Whether the movie playing (hle_movie_playing) is one that loops: the
+ * title's background. */
+int hle_movie_loops(void) { return sMovieLoops; }
+
+/* The touch controls' Skip: the movie playing skipped, as + held does. */
+void hle_movie_skip(void) { sSkipWanted = 1; }
 
 /* int ThpManager::virt0x18(int sub, u32* args) */
 void f_801776E0(ppc_t* c) {
@@ -244,14 +254,15 @@ void f_801776E0(ppc_t* c) {
     if (sub == THP_SYS_OPEN) {
         sMovieLoops = LD32(args + 4) != 0;
         sMoviePolls = 0;
+        sSkipWanted = 0;
     }
     f_801776E0_orig(c);
     if (sub == THP_SYS_STATE && !sMovieLoops && c->r[3] == THP_PLAYING) {
         uint64_t now = ppc_timebase();
         if (!(hle_wpad_held() & HOST_PAD_PLUS)) sPlusSince = 0;
         else if (!sPlusSince) sPlusSince = now;
-        if (++sMoviePolls > SKIP_AFTER_POLLS && (skip || (sPlusSince && now - sPlusSince >= SKIP_HOLD))) {
-            if (!skip) HLE_LOG("movie skipped (+ held)");
+        if (++sMoviePolls > SKIP_AFTER_POLLS && (skip || sSkipWanted || (sPlusSince && now - sPlusSince >= SKIP_HOLD))) {
+            if (!skip) HLE_LOG("movie skipped (%s)", sSkipWanted ? "Skip touched" : "+ held");
             c->r[3] = THP_FINISHED;
         }
     }

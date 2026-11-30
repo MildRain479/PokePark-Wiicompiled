@@ -142,6 +142,12 @@ enum {
 
 static uint32_t sManager; /* as it updates its cameras */
 
+/* The kind of camera in use: its vtable (0 until the manager is seen). */
+uint32_t hle_camera_kind(void) {
+    uint32_t cur = sManager ? LD32(sManager + MGR_CURRENT) : 0;
+    return cur ? LD32(cur) : 0;
+}
+
 static int in_first_person(void) {
     uint32_t firstPerson = sManager ? LD32(sManager + MGR_FIRST_PERSON) : 0;
     return firstPerson && LD32(sManager + MGR_CURRENT) == firstPerson;

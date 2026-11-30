@@ -176,8 +176,14 @@ const uint32_t* options_draw(int w, int h);
 /* How many times options_draw has drawn its image again (it returns the
  * same buffer while nothing changed). */
 unsigned options_draws(void);
+/* 1 if options_draw's last drawing changed only part r (x, y, w, h) of
+ * its image (the Options rows scrolled). */
+int options_changed_part(int* r);
 /* Android: a tap at window pixel (x, y); returns 1 if the tab used it. */
 int options_touch(int x, int y);
+/* Android: a finger dragged dy window pixels down the open book (up is
+ * negative), which scrolls its rows. */
+void options_drag(float dy);
 /* Scripted presses (HOST_PAD_* bits held), as the controller's; returns 1
  * if the tab is open. */
 int options_script(uint32_t held);
