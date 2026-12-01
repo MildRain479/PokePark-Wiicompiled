@@ -7,8 +7,14 @@
  * long stall), it plays silence until primed again. Frames that arrive
  * with the ring full are dropped, which bounds the latency.
  *
+ * When the output device changes (headphones plugged in or pulled out, a
+ * Bluetooth headset connecting), AAudio disconnects the stream: it's
+ * closed and a new one opened on the device now in use, from a thread of
+ * its own, as the error callback mustn't do it.
+ *
  * RECOMP_AUDIO=0 turns sound off. */
 #include <aaudio/AAudio.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,6 +29,9 @@ static AAudioStream* sStream;
 static int16_t sRing[RING_FRAMES * 2];
 static atomic_uint sWritten, sRead; /* frames, ever */
 static int sPriming = 1;            /* the callback's */
+static pthread_mutex_t sLock = PTHREAD_MUTEX_INITIALIZER; /* sStream, sPaused */
+static int sPaused;
+static atomic_int sReopening;
 
 static void push(const int16_t* lr, int frames) {
     unsigned w = atomic_load_explicit(&sWritten, memory_order_relaxed);
@@ -58,35 +67,75 @@ static aaudio_data_callback_result_t callback(AAudioStream* s, void* user, void*
     return AAUDIO_CALLBACK_RESULT_CONTINUE;
 }
 
-/* While the app is in the background (window_android.c). */
-void audio_android_pause(int paused) {
-    if (!sStream) return;
-    if (paused) AAudioStream_requestPause(sStream);
-    else AAudioStream_requestStart(sStream);
-}
+static void error_callback(AAudioStream* s, void* user, aaudio_result_t error);
 
-void audio_init(void) {
+static AAudioStream* open_stream(void) {
     AAudioStreamBuilder* b;
-    const char* e = getenv("RECOMP_AUDIO");
-    if (e && *e == '0') return;
-    if (AAudio_createStreamBuilder(&b) != AAUDIO_OK) return;
+    AAudioStream* stream = NULL;
+    if (AAudio_createStreamBuilder(&b) != AAUDIO_OK) return NULL;
     AAudioStreamBuilder_setFormat(b, AAUDIO_FORMAT_PCM_I16);
     AAudioStreamBuilder_setChannelCount(b, 2);
     AAudioStreamBuilder_setSampleRate(b, HOST_AUDIO_RATE);
     AAudioStreamBuilder_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
     AAudioStreamBuilder_setUsage(b, AAUDIO_USAGE_GAME);
     AAudioStreamBuilder_setDataCallback(b, callback, NULL);
-    if (AAudioStreamBuilder_openStream(b, &sStream) != AAUDIO_OK) {
-        fprintf(stderr, "audio: no output stream; running without sound\n");
-        sStream = NULL;
-    }
+    AAudioStreamBuilder_setErrorCallback(b, error_callback, NULL);
+    if (AAudioStreamBuilder_openStream(b, &stream) != AAUDIO_OK) stream = NULL;
     AAudioStreamBuilder_delete(b);
-    if (!sStream) return;
+    return stream;
+}
+
+/* The stream disconnected (its device gone or another taken up): a new
+ * one on the device now in use. */
+static void* reopen(void* unused) {
+    (void)unused;
+    pthread_mutex_lock(&sLock);
+    if (sStream) {
+        AAudioStream_requestStop(sStream);
+        AAudioStream_close(sStream);
+    }
+    sPriming = 1;
+    sStream = open_stream();
+    if (sStream && !sPaused) AAudioStream_requestStart(sStream);
+    fprintf(stderr, "audio: output device changed; %s\n", sStream ? "stream reopened" : "no stream now");
+    pthread_mutex_unlock(&sLock);
+    atomic_store(&sReopening, 0);
+    return NULL;
+}
+
+static void error_callback(AAudioStream* s, void* user, aaudio_result_t error) {
+    pthread_t t;
+    (void)s;
+    (void)user;
+    if (error != AAUDIO_ERROR_DISCONNECTED || atomic_exchange(&sReopening, 1)) return;
+    if (pthread_create(&t, NULL, reopen, NULL) == 0) pthread_detach(t);
+    else atomic_store(&sReopening, 0);
+}
+
+/* While the app is in the background (window_android.c). */
+void audio_android_pause(int paused) {
+    pthread_mutex_lock(&sLock);
+    sPaused = paused;
+    if (sStream) {
+        if (paused) AAudioStream_requestPause(sStream);
+        else AAudioStream_requestStart(sStream);
+    }
+    pthread_mutex_unlock(&sLock);
+}
+
+void audio_init(void) {
+    const char* e = getenv("RECOMP_AUDIO");
+    if (e && *e == '0') return;
+    sStream = open_stream();
+    if (!sStream) {
+        fprintf(stderr, "audio: no output stream; running without sound\n");
+        return;
+    }
     if (AAudioStream_requestStart(sStream) != AAUDIO_OK) {
         fprintf(stderr, "audio: the stream wouldn't start; running without sound\n");
         return;
     }
-    fprintf(stderr, "audio: AAudio, %d Hz stereo, %d ms buffered\n", AAudioStream_getSampleRate(sStream),
+    fprintf(stderr, "audio: AAudio, %d Hz stereo, %d ms buffered\n",AAudioStream_getSampleRate(sStream),
             PRIME_FRAMES * 1000 / HOST_AUDIO_RATE);
     g_host_audio_push = push;
 }
