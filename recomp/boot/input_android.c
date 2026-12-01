@@ -256,6 +256,8 @@ static const Control kButtons[] = {
     {3.3f, 0.8f, 0.45f, HOST_PAD_HOME, "View"},
 };
 #define BUTTONS ((int)(sizeof(kButtons) / sizeof(kButtons[0])))
+/* The start menu has no Shake (whose button sat on its bar's Back). */
+#define SHOWN(b) (!sNoShake || !(kButtons[b].bit & (HOST_PAD_SHAKE | HOST_PAD_SHAKE2)))
 /* A movie's Skip, where 2 is. */
 static const Control kSkip = {-1.7f, -1.9f, 0.85f, 0, "Skip"};
 
@@ -271,6 +273,7 @@ static void place(const Control* c, int w, int h, float* x, float* y, float* r) 
 
 static int sControllerLast;
 static volatile int sMode; /* hle_touch_mode(), at the last read */
+static volatile int sNoShake; /* the start menu's up, where nothing's shaken */
 static float sGlide;       /* the Options rows still gliding, pixels a read */
 static uint32_t sTouchHeld;            /* buttons held by touches */
 static float sStickX, sStickY;         /* the touch stick, -1 to 1, y up */
@@ -279,6 +282,133 @@ static float sCamX, sCamY, sPtrX, sPtrY; /* dragged since the last read, in mous
 /* A screen's drag as so many mouse pixels: about as the mouse turns the
  * camera across a window. */
 static float drag_scale(int w) { return w > 0 ? 1600.0f / w : 1.0f; }
+
+/* The start menu's screens by touch (hle_start_menu_cursor): what's
+ * touched is gone to, the d-pad pressed and let go until the game's cursor
+ * is on it, and then 2 pressed. */
+static int sMenu, sGoalRow = -1, sGoalColumn; /* the column -1: any */
+static int64_t sGoalStart, sGoalPhase;
+static uint32_t sGoalBit; /* held in this phase; none while let go */
+
+/* (x, y) on the screen's 16:9 picture, from 0 to 1. */
+static void on_picture(float x, float y, int w, int h, float* u, float* v) {
+    float pw = w < h * 16.0f / 9.0f ? (float)w : h * 16.0f / 9.0f, ph = pw * 9.0f / 16.0f;
+    *u = (x - (w - pw) / 2) / pw;
+    *v = (y - (h - ph) / 2) / ph;
+}
+
+/* What's at (x, y) on the start menu's screen: its row and column (-1:
+ * any); 0 if nothing, or no such screen is up. */
+static int menu_at(float x, float y, int w, int h, int* row, int* column) {
+    static const float kPictureEdges[5] = {0.29f, 0.399f, 0.5f, 0.603f, 0.705f};
+    float u, v;
+    int r, c, menu = hle_start_menu_cursor(&r, &c);
+    on_picture(x, y, w, h, &u, &v);
+    *column = -1;
+    if (menu == HLE_MENU_FILES) {
+        /* Four files, two by two, over Arcade's plank. */
+        if (u >= 0.19f && u <= 0.81f && v >= 0.71f && v <= 0.81f) *row = 2;
+        else if (u < 0.18f || u > 0.82f || v < 0.08f || v > 0.69f) return 0;
+        else *row = v < 0.386f ? 0 : 1, *column = u < 0.5f ? 0 : 1;
+    } else if (menu == HLE_MENU_PICTURE) {
+        /* Two rows of four. */
+        if (v < 0.29f || v > 0.66f || u < kPictureEdges[0] || u > kPictureEdges[4]) return 0;
+        *row = v < 0.477f ? 0 : 1;
+        for (*column = 0; u > kPictureEdges[*column + 1]; ++*column) {}
+    } else if (menu == HLE_MENU_FILE) {
+        /* Three signs, one under another. */
+        if (u < 0.23f || u > 0.76f || v < 0.27f || v > 0.83f) return 0;
+        *row = v < 0.505f ? 0 : v < 0.675f ? 1 : 2;
+        *column = 0;
+    } else if (menu == HLE_MENU_YES_NO) {
+        /* Yes and No side by side, under the question. */
+        if (v < 0.6f || v > 0.82f || u < 0.22f || u > 0.8f || (u > 0.48f && u < 0.52f)) return 0;
+        *row = 0;
+        *column = u < 0.5f ? 0 : 1;
+    } else if (menu == HLE_MENU_OK) {
+        /* Its panel, anywhere. */
+        if (u < 0.18f || u > 0.82f || v < 0.18f || v > 0.81f) return 0;
+        *row = *column = 0;
+    }
+    return menu;
+}
+
+/* The menus' bar along the bottom: its Back (1) and Select (2); 0 if
+ * neither. */
+static uint32_t bar_at(float x, float y, int w, int h) {
+    float u, v;
+    on_picture(x, y, w, h, &u, &v);
+    if (v < 0.84f || v > 0.96f) return 0;
+    if (u >= 0.53f && u < 0.675f) return HOST_PAD_1;
+    if (u >= 0.675f && u <= 0.84f) return HOST_PAD_2;
+    return 0;
+}
+
+/* A Yes/No in the park (HLE_TOUCH_YES_NO): Yes (1) or No (0) at (x, y),
+ * or -1. They're side by side under the message window, a little room
+ * around each (the one highlighted is drawn larger). */
+#define YES_NO_TOP 0.48f
+#define YES_NO_BOTTOM 0.69f
+#define YES_LEFT 0.22f
+#define YES_RIGHT 0.44f
+#define NO_LEFT 0.55f
+#define NO_RIGHT 0.80f
+static int sYesGoal = -1; /* the one touched (1 Yes, 0 No); -1 if none is being answered */
+static int64_t sYesStart, sYesPhase;
+static uint32_t sYesBit;
+static int yes_no_at(float x, float y, int w, int h) {
+    float u, v;
+    on_picture(x, y, w, h, &u, &v);
+    if (v < YES_NO_TOP || v > YES_NO_BOTTOM) return -1;
+    if (u >= YES_LEFT && u <= YES_RIGHT) return 1;
+    if (u >= NO_LEFT && u <= NO_RIGHT) return 0;
+    return -1;
+}
+
+/* Each read: what's pressed, going to what was touched. */
+static uint32_t menu_step(void) {
+    int64_t now = now_ms();
+    int row, column;
+    if (sGoalRow < 0) return 0;
+    if (hle_start_menu_cursor(&row, &column) != sMenu || now - sGoalStart > 4000) {
+        sGoalRow = -1;
+        return 0;
+    }
+    if (now - sGoalPhase < 100) return sGoalBit;
+    sGoalPhase = now;
+    if (sGoalBit) {
+        if (sGoalBit == HOST_PAD_2) sGoalRow = -1;
+        return sGoalBit = 0;
+    }
+    if (row < 0) return 0; /* busy: waited for */
+    if (row < sGoalRow) sGoalBit = HOST_PAD_SCREEN_DOWN;
+    else if (row > sGoalRow) sGoalBit = HOST_PAD_SCREEN_UP;
+    else if (sGoalColumn >= 0 && column < sGoalColumn) sGoalBit = HOST_PAD_SCREEN_RIGHT;
+    else if (sGoalColumn >= 0 && column > sGoalColumn) sGoalBit = HOST_PAD_SCREEN_LEFT;
+    else sGoalBit = HOST_PAD_2;
+    return sGoalBit;
+}
+
+/* Each read, a Yes/No touched: left or right till that one's highlighted
+ * (a tenth of a second pressed, a tenth let go), then 2. */
+static uint32_t yes_no_step(void) {
+    int64_t now = now_ms();
+    int on;
+    if (sYesGoal < 0) return 0;
+    if (sMode != HLE_TOUCH_YES_NO || now - sYesStart > 3000) {
+        sYesGoal = -1;
+        return sYesBit = 0;
+    }
+    if (now - sYesPhase < 100) return sYesBit;
+    sYesPhase = now;
+    if (sYesBit) {
+        if (sYesBit == HOST_PAD_2) sYesGoal = -1;
+        return sYesBit = 0;
+    }
+    if ((on = hle_yes_no_highlighted()) < 0) return 0; /* moving over: waited for */
+    sYesBit = on == sYesGoal ? HOST_PAD_2 : sYesGoal ? HOST_PAD_SCREEN_LEFT : HOST_PAD_SCREEN_RIGHT;
+    return sYesBit;
+}
 
 /* Gives each new touch its role, and works out what the touches hold. */
 static void touches(int w, int h) {
@@ -302,6 +432,35 @@ static void touches(int w, int h) {
                     t->role = ROLE_BUTTON;
                     t->bit = HOST_PAD_2;
                 }
+            } else if (!open && sMode == HLE_TOUCH_MENU) {
+                /* A start menu screen (the save files, Choose Your Picture,
+                 * a file's menu), touched as it is, the controls hidden:
+                 * what's touched gone to and chosen, the bar's Back and
+                 * Select as 1 and 2, and the Options button. */
+                int menu = 0, row, column;
+                uint32_t bar = 0;
+                if (!options_touch((int)t->x0, (int)t->y0) && !(menu = menu_at(t->x0, t->y0, w, h, &row, &column)))
+                    bar = bar_at(t->x0, t->y0, w, h);
+                if (menu) {
+                    sMenu = menu;
+                    sGoalRow = row;
+                    sGoalColumn = column;
+                    sGoalStart = sGoalPhase = now_ms();
+                    sGoalBit = 0;
+                }
+                t->role = bar ? ROLE_BUTTON : ROLE_USED;
+                t->bit = bar;
+            } else if (!open && sMode == HLE_TOUCH_YES_NO) {
+                /* A Yes/No in the park, the controls hidden: Yes or No
+                 * touched is highlighted, then 2 pressed. */
+                int yes = yes_no_at(t->x0, t->y0, w, h);
+                if (yes >= 0 && sYesGoal < 0) {
+                    hle_yes_no_answer(yes);
+                    sYesGoal = yes;
+                    sYesStart = sYesPhase = now_ms();
+                    sYesBit = 0;
+                }
+                t->role = ROLE_USED;
             } else if (!open && sMode == HLE_TOUCH_MOVIE) {
                 place(&kSkip, w, h, &cx, &cy, &r);
                 if (hypotf(t->x0 - cx, t->y0 - cy) < r * 1.25f) hle_movie_skip();
@@ -321,11 +480,16 @@ static void touches(int w, int h) {
                 if (hypotf(t->x0 - cx, t->y0 - cy) < r * 1.4f) t->role = ROLE_STICK;
                 for (b = 0; b < BUTTONS; b++) {
                     place(&kButtons[b], w, h, &cx, &cy, &r);
-                    if (hypotf(t->x0 - cx, t->y0 - cy) < r * 1.25f) {
+                    if (SHOWN(b) && hypotf(t->x0 - cx, t->y0 - cy) < r * 1.25f) {
                         t->role = ROLE_BUTTON;
                         t->bit = kButtons[b].bit;
                     }
                 }
+                /* The start menu's screens with the controls (the
+                 * password's): its bar's Back and Select where no control
+                 * is. */
+                if (t->role == ROLE_CAMERA && sNoShake && (t->bit = bar_at(t->x0, t->y0, w, h)) != 0)
+                    t->role = ROLE_BUTTON;
                 if (t->role == ROLE_CAMERA && options_touch((int)t->x0, (int)t->y0)) t->role = ROLE_USED;
             }
         }
@@ -377,6 +541,8 @@ static void touches(int w, int h) {
         sGlide *= 0.92f;
         if (fabsf(sGlide) < 0.5f || !menu_is_open()) sGlide = 0;
     }
+    held |= menu_step();
+    held |= yes_no_step();
     sTouchHeld = held;
     sStickX = sx;
     sStickY = sy;
@@ -473,6 +639,7 @@ static int read_pad(int chan, uint32_t* held) {
     pthread_mutex_lock(&sLock);
     controller_state(&buttons, &stick);
     sMode = hle_touch_mode();
+    sNoShake = hle_touch_in_start_menu();
     touches(w, h);
     pthread_mutex_unlock(&sLock);
     options_controller(buttons, buttons | stick);
@@ -953,11 +1120,12 @@ static void draw_control(const Control* c, int held) {
 
 static void draw_button(int b, int held) { draw_control(&kButtons[b], held); }
 
-/* The title's "Touch the screen", between the logo and its "Please Press",
- * with a dark edge to read on the moving picture. */
+/* The title's "Touch the screen", where its "Please Press 2" was (taken
+ * off while the screen's touched: hle_prompts.c), with a dark edge to read
+ * on the moving picture. */
 static void draw_title_hint(void) {
     static const int kEdge[8][2] = {{-1, 0}, {1, 0}, {0, -1}, {0, 1}, {-1, -1}, {1, -1}, {-1, 1}, {1, 1}};
-    float size = sH * 0.05f, cx = sW / 2.0f, cy = sH * 0.71f, e = size * 0.06f + 1;
+    float size = sH * 0.05f, cx = sW / 2.0f, cy = sH * 0.77f, e = size * 0.06f + 1;
     int i;
     for (i = 0; i < 8; i++) text("Touch the screen", cx + kEdge[i][0] * e, cy + kEdge[i][1] * e, size, sW * 0.6f, 0xC0000000u);
     text("Touch the screen", cx, cy, size, sW * 0.6f, 0xFFFFFFFFu);
@@ -1058,11 +1226,11 @@ const uint32_t* menu_draw(int w, int h) {
     static int drawnX, drawnY, drawn, special;
     const uint32_t* opt = options_draw(w, h);
     int touching = !menu_is_open() && !input_controller_last(), mode = sMode;
-    /* The controls while the game can be played or a Yes/No answered;
-     * hidden on the title, in the story's scenes and while a message waits
-     * to be read (a touch anywhere goes on), and a Skip in their place in
-     * a movie. */
-    int show = touching && g_settings.touch_controls && (mode == HLE_TOUCH_PLAY || mode == HLE_TOUCH_YES_NO);
+    /* The controls while the game can be played; hidden on the title, in
+     * the story's scenes, while a message waits to be read (a touch
+     * anywhere goes on) or a Yes/No to be answered (Yes or No touched),
+     * and a Skip in their place in a movie. */
+    int show = touching && g_settings.touch_controls && mode == HLE_TOUCH_PLAY;
     int skip = touching && mode == HLE_TOUCH_MOVIE, hint = touching && mode == HLE_TOUCH_TITLE;
     unsigned base = 2166136261u;
     /* What's under the controls, and where: all of it redrawn only when
@@ -1070,7 +1238,7 @@ const uint32_t* menu_draw(int w, int h) {
      * their own boxes, which the device then copies alone: the whole of a
      * phone's screen, drawn and uploaded on every move of the stick, made
      * the frame rate stutter. */
-    unsigned parts[5] = {(unsigned)(show | skip << 1 | hint << 2), opt ? options_draws() : ~0u, (unsigned)w, (unsigned)h,
+    unsigned parts[5] = {(unsigned)(show | skip << 1 | hint << 2 | sNoShake << 3),opt ? options_draws() : ~0u, (unsigned)w, (unsigned)h,
                          (unsigned)hle_font_metrics(&(int){0}, &(int){0}, &(int){0})};
     int i, sx = (int)(sStickX * 8), sy = (int)(sStickY * 8);
     uint32_t held = sTouchHeld;
@@ -1116,7 +1284,8 @@ const uint32_t* menu_draw(int w, int h) {
         draw_stick_base();
         keep_stick_base();
         draw_knob(sStickX, sStickY);
-        for (i = 0; i < BUTTONS; i++) draw_button(i, (held & kButtons[i].bit) != 0);
+        for (i = 0; i < BUTTONS; i++)
+            if (SHOWN(i)) draw_button(i, (held & kButtons[i].bit) != 0);
         sPartOnly = 0;
         sGeneration++;
     } else if (held != drawnHeld || sx != drawnX || sy != drawnY) {
@@ -1127,7 +1296,7 @@ const uint32_t* menu_draw(int w, int h) {
             grow(sPart, sStickBox);
         }
         for (i = 0; i < BUTTONS; i++) {
-            if (((held ^ drawnHeld) & kButtons[i].bit) == 0) continue;
+            if (((held ^ drawnHeld) & kButtons[i].bit) == 0 || !SHOWN(i)) continue;
             control_box(&kButtons[i], box);
             clear_box(opt, box);
             draw_button(i, (held & kButtons[i].bit) != 0);

@@ -288,6 +288,10 @@ static uint32_t prompt_generation(void) {
     return settings_generation() * 8 + (uint32_t)pad_kind() * 2 + (uint32_t)input_controller_last();
 }
 
+#ifdef __ANDROID__
+static int touch_last(void) { return !input_controller_last(); }
+#endif
+
 static void button_name(uint32_t button, char* out, int n) {
     int a;
     for (a = 0; a < ACT_COUNT && kBit[a] != button; a++) {}
@@ -318,5 +322,8 @@ void prompts_init(void) {
     g_host_text_language = text_language;
     g_host_prompt_icon = prompt_icon;
     g_host_prompt_generation = prompt_generation;
+#ifdef __ANDROID__
+    g_host_touch_last = touch_last;
+#endif
     g_host_button_name = button_name;
 }

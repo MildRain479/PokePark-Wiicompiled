@@ -19,6 +19,7 @@
 
 int (*g_host_prompt_icon)(uint32_t button, int layer, uint8_t* coverage, int w, int h);
 uint32_t (*g_host_prompt_generation)(void);
+int (*g_host_touch_last)(void);
 
 #define FIRST_ICON 0xE041 /* the d-pad; then A, B, HOME, +, -, 1, 2 */
 #define ICONS 8
@@ -242,6 +243,7 @@ typedef struct {
     uint8_t rgba[MAX_COLOURS][4];
     uint8_t* original; /* the game's indices, w x h */
     Spot spots[MAX_SPOTS]; /* where its buttons are */
+    int blank;             /* cleared (the title's, while it's touched) */
 } Picture;
 
 static Picture sPictures[MAX_PICTURES];
@@ -386,6 +388,24 @@ static void draw_pictures(void) {
             sPictures[i--] = sPictures[--sPictureCount];
             continue;
         }
+        /* The title's "Please Press 2" (all TitleParts has), gone while
+         * the screen's touched: its "Touch the screen" there instead
+         * (input_android.c). */
+        if (!strcmp(b->kind->name, "TitleParts") && g_host_touch_last && g_host_touch_last()) {
+            int x, y, clear = nearest(b, 0, 0, 0, 0);
+            for (y = 0; y < b->kind->h; y++) {
+                for (x = 0; x < b->kind->w; x++) ST8(ci8_byte(b->image, b->kind->w, x, y), (uint32_t)clear);
+            }
+            b->blank = 1;
+            continue;
+        }
+        if (b->blank) {
+            int x, y;
+            for (y = 0; y < b->kind->h; y++) {
+                for (x = 0; x < b->kind->w; x++) ST8(ci8_byte(b->image, b->kind->w, x, y), b->original[y * b->kind->w + x]);
+            }
+            b->blank = 0;
+        }
         for (k = 0; k < b->kind->spotCount; k++) draw_spot(b, &b->spots[k]);
     }
 }
@@ -401,7 +421,7 @@ static int column_marked(const Picture* b, int x, int y0, int y1) {
 }
 
 /* The bar's "1 Back" is followed by the next button where the English
- * word ends, a little after (x 103: German's "Zurück" just fits): in the
+ * word ends, a little after (x 103: German's "ZurÃ¼ck" just fits): in the
  * PAL games a longer word runs under that button ("Retou" in French,
  * "Indiet" in Italian). Such a word is squeezed across, in the picture,
  * to end there. */

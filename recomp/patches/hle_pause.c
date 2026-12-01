@@ -8,9 +8,10 @@
  * chosen, which it clears on going into one of them (Pikachu's Stats, the
  * Friend List, saving). Left and right do nothing there.
  *
- * The save file screen (Game 1, Game 2, Arcade) is a menu script too, and
- * where its cursor is couldn't be found; it is up while its Arcade plank is
- * drawn (its texture, MaAtMenu, loaded for drawing: GXLoadTexObj).
+ * The save file screen (four files, Arcade) is a menu script too, its
+ * cursor in the script's object (hle_start_menu_cursor, for touches); it
+ * is up while its Arcade plank is drawn (its texture, MaAtMenu, loaded for
+ * drawing: GXLoadTexObj).
  *
  * The pictures are textures of Pause.brres, which stays loaded, and of the
  * start menu's Main.brres: found as each file is set up (ResTex::Init,
@@ -19,6 +20,7 @@
 #include <string.h>
 
 #include "hle.h"
+#include "host_input.h"
 
 static uint32_t sPause;
 
@@ -46,6 +48,85 @@ void f_80222E00(ppc_t* c) {
 }
 
 int hle_file_select_shown(void) { return sArcadeDrawn && ppc_timebase() - sArcadeDrawn < PPC_TB_HZ / 8; }
+
+/* The start menu's screens worked by touch (input_android.c), and their
+ * cursors, kept in the start menu script's (fscript) object: found by what
+ * changed there as each was moved. Each screen is the script waiting at
+ * its own place (+0 in the object, from its code), and the save file
+ * screen while its Arcade plank is drawn, too.
+ *   save files: row (0 and 1 the four files, 2 Arcade) and column
+ *   Choose Your Picture: row (2) and column (4) of the pictures
+ *   a file's menu: Play in PokePark, Password, Options
+ *   Choose Your Picture's Yes/No ("Would you like to choose this
+ *   Picture?"): +0x194 set with Yes highlighted, clear with No
+ *   "New game created!" and its OK */
+#define FILES_AT 0x2A38
+#define PICTURE_AT 0x3070
+#define PICTURE_YES_NO_AT 0x3854
+#define FILE_MENU_AT 0x40E0
+#define YES_NO_YES 0x194
+#define CREATED_AT 0x3D4C
+#define CURSOR_ROW 0x1CC
+#define CURSOR_COLUMN 0x1D0
+#define FILE_MENU_CURSOR 0x1E8
+static uint32_t sStartScript;
+static uint64_t sStartRun; /* when it last ran, on the time base */
+
+/* The script between screens (+0x10 not 0 while it moves on: saving, or
+ * one screen giving way to the next). */
+int hle_start_menu_busy(void) {
+    return sStartScript && ppc_timebase() - sStartRun <= PPC_TB_HZ / 8 && LD32(sStartScript + 0x10) != 0;
+}
+
+int hle_start_menu_cursor(int* row, int* column) {
+    uint32_t at, r, c, n = 0, rows = 0, columns = 0;
+    if (!sStartScript || ppc_timebase() - sStartRun > PPC_TB_HZ / 8) return 0;
+    at = LD32(sStartScript) - LD32(sStartScript + 0x14);
+    r =LD32(sStartScript + CURSOR_ROW);
+    c = LD32(sStartScript + CURSOR_COLUMN);
+    if (at == FILES_AT && hle_file_select_shown()) n = HLE_MENU_FILES, rows = 3, columns = 2;
+    else if (at == PICTURE_AT) n = HLE_MENU_PICTURE, rows = 2, columns = 4;
+    else if (at == FILE_MENU_AT) n = HLE_MENU_FILE, r = LD32(sStartScript + FILE_MENU_CURSOR), c = 0, rows = 3, columns = 1;
+    else if (at == PICTURE_YES_NO_AT) n = HLE_MENU_YES_NO, r = 0, c = !LD32(sStartScript + YES_NO_YES), rows = 1, columns = 2;
+    else if (at == CREATED_AT) n = HLE_MENU_OK, r = c = 0, rows = columns = 1;
+    if (!n || r >= rows || c >= columns) return 0;
+    *row = (int)r;
+    *column = (int)c;
+    /* The cursor still sliding over (+0x10 -1 meanwhile): no 2 taken yet. */
+    if (LD32(sStartScript + 0x10) == ~0u) *row = *column = -1;
+    return (int)n;
+}
+
+/* The Pad's Yes/Nos ("Would you like to save a record of your
+ * adventure?", "Would you like to quit the game?"), its script's own: the
+ * script waiting at its place, in a routine whose call returns to
+ * PAD_YES_NO_RETURN in its code. The script keeps its calls at +0x34 on,
+ * 12 bytes each: where it goes back to, the caller's frame (a place in the
+ * script's object, its variables below it), and its code. The one
+ * highlighted is the caller's variable at -0x10: 1 No, 0 Yes, something
+ * else while the highlight slides over (found by what changed as it was
+ * moved, on both). */
+#define PAD_SCRIPT_NAME0 0x9024ADB5u
+#define PAD_SCRIPT_NAME1 0x5F1F30D8u
+#define PAD_YES_NO_AT 0x3CD0
+#define PAD_YES_NO_RETURN 0x440C
+#define SCRIPT_CALLS 0x34
+static uint32_t sPadScript;
+static uint64_t sPadRun; /* when it last ran, on the time base */
+
+int hle_pad_yes_no(int* yes) {
+    uint32_t code, at, v;
+    if (!sPadScript || ppc_timebase() - sPadRun > PPC_TB_HZ / 8) return 0;
+    code = LD32(sPadScript + 0x14);
+    if (LD32(sPadScript) - code != PAD_YES_NO_AT) return 0;
+    for (at = sPadScript + SCRIPT_CALLS; at < sPadScript + SCRIPT_CALLS + 16 * 12; at += 12) {
+        if (LD32(at) != code + PAD_YES_NO_RETURN) continue;
+        v = LD32(LD32(at + 4) - 0x10);
+        *yes = v > 1 ? -1 : !v;
+        return 1;
+    }
+    return 0;
+}
 
 /* The password screen is mnStartMenu's script waiting at one place, and the
  * Unlock all button drawn on it (options.c) goes the way a password does, so
@@ -94,6 +175,17 @@ void f_802EE5D0(ppc_t* c) {
     int i;
     f_802EE5D0_orig(c);
     code = LD32(script + 0x14);
+    /* The Pad's script, by the name in its header. */
+    if (code && LD32(code + 0x14) == PAD_SCRIPT_NAME0 && LD32(code + 0x18) == PAD_SCRIPT_NAME1) {
+        sPadScript = script;
+        sPadRun = ppc_timebase();
+    }
+    /* The start menu's script (mnStartMenu's: the password screen's too):
+     * which screen, and where its cursor is. */
+    if (code && LD32(code + PASSWORD_CODES) == FIRST_PASSWORD_CODE) {
+        sStartScript = script;
+        sStartRun = ppc_timebase();
+    }
     if (!code || LD32(script) != code + PASSWORD_WAITING || LD32(code + PASSWORD_CODES) != FIRST_PASSWORD_CODE)
         return;
     sPasswordShown = ppc_timebase();

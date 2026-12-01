@@ -68,6 +68,10 @@ extern int (*g_host_script_input)(uint32_t held);
 extern int (*g_host_prompt_icon)(uint32_t button, int layer, uint8_t* coverage, int w, int h);
 /* Changes whenever those icons may have. */
 extern uint32_t (*g_host_prompt_generation)(void);
+/* Whether the screen was touched last (on a phone; NULL elsewhere): the
+ * title's "Please Press 2" is taken off then. Changes only with the
+ * generation. */
+extern int (*g_host_touch_last)(void);
 /* The name of what the player has bound to a button (a HOST_PAD_* bit) on
  * the device used last, as the settings menu shows it ("Q", "LB"); "" if
  * nothing is. For text that names it (hle_text.c). */
@@ -85,7 +89,26 @@ extern int (*g_host_text_language)(void);
 /* What the game shows, for the touch controls (hle_touch_state.c's
  * hle_touch_mode): a movie that can be skipped (hle_movie_skip), the
  * title screen, a message waiting to be read, a Yes/No to answer, a
- * cutscene, or the game itself. */
-enum { HLE_TOUCH_PLAY, HLE_TOUCH_MOVIE, HLE_TOUCH_TITLE, HLE_TOUCH_MESSAGE, HLE_TOUCH_YES_NO, HLE_TOUCH_CUTSCENE };
+ * cutscene, a start menu screen worked by touch (hle_start_menu_cursor),
+ * or the game itself. */
+enum { HLE_TOUCH_PLAY, HLE_TOUCH_MOVIE, HLE_TOUCH_TITLE, HLE_TOUCH_MESSAGE, HLE_TOUCH_YES_NO, HLE_TOUCH_CUTSCENE,
+       HLE_TOUCH_MENU };
 int hle_touch_mode(void);
 void hle_movie_skip(void);
+/* With a Yes/No up (HLE_TOUCH_YES_NO), highlights Yes (1) or No (0) on it,
+ * for a 2 pressed next to answer (the Pad's: for left or right first). */
+void hle_yes_no_answer(int yes);
+/* The one highlighted on it: Yes (1) or No (0); -1 while that's moving
+ * over, or not known. */
+int hle_yes_no_highlighted(void);
+/* The start menu's screen worked by touch, and its cursor (hle_pause.c):
+ * the save files (rows 0 and 1 the four files, 2 Arcade; two columns),
+ * Choose Your Picture (two rows of four), or a file's menu (three rows:
+ * Play in PokePark, Password, Options), Choose Your Picture's Yes/No (a
+ * row of two: Yes, No), or "New game created!" (its OK); 0 if none is up.
+ * The row and column are -1 while the cursor's still sliding over. */
+enum { HLE_MENU_FILES = 1, HLE_MENU_PICTURE, HLE_MENU_FILE, HLE_MENU_YES_NO, HLE_MENU_OK };
+int hle_start_menu_cursor(int* row, int* column);
+/* The start menu's scene is up (the title, the save files and their
+ * screens): no shaking there, for the touch controls. */
+int hle_touch_in_start_menu(void);
