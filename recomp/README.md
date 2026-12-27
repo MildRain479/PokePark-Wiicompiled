@@ -257,6 +257,14 @@ Diagnostics:
 - `RECOMP_GX_LOG=1` logs every presented frame with draw counts.
 - `RECOMP_GX_DEBUG_FRAME=<n>` prints each draw of frame n: viewport, TEV
   stages and the first vertices.
+- Started by a double click, the Windows game writes all this to `log.txt`
+  beside the program (the last start's is kept as `log_previous.txt`), and
+  names that file when it has to close on an error. A graphics error also
+  sets the other renderer for the next start (`gpu_fatal`).
+- `RECOMP_GX_DUMP_SHRINK=<n>` keeps every nth pixel each way in dumped
+  frames, for dumping every frame of a stretch of play.
+- `RECOMP_GL_PRESENT=swapbuffers` or `dxgi` presents OpenGL's picture that
+  way; otherwise it's DXGI, and SwapBuffers on Intel's driver.
 - `RECOMP_GX_DUMP=<dir>` writes every 30th presented frame as a BMP;
   `RECOMP_GX_DUMP_EVERY=<n>` changes the interval.
 - `RECOMP_GX_HIDDEN=1` keeps the window hidden.
@@ -313,6 +321,14 @@ Diagnostics:
   run.
 - `RECOMP_SKIP_MOVIES=1` ends movies that don't loop after about a
   second (the 56 s opening), for reaching the park quickly in tests.
+- `RECOMP_GYRO_FIX=0` (Android) leaves the gyroscope's readings as they come, and
+  `1` puts right on any handheld what the AYN Thor's sensor driver spoils
+  (`boot/gyro_sh5001.h`); otherwise that is for the Thor alone.
+  `RECOMP_MOTION_LOG=1` logs the motion sensors, and
+  `RECOMP_MOTION_RECORD=<file>` writes every reading to a file.
+- `RECOMP_RETRACE_PHASE=<ms>` sets how long after the game's update
+  clock ticks the emulated retrace comes (-1, the default, leaves it
+  where it fell at the start).
 - `RECOMP_VI_HZ=<rate>` sets the video refresh and frame rate (default
   60; 59.94 is the Wii's).
 - `RECOMP_THP=orig` decodes THP movies with the game's own decoder;

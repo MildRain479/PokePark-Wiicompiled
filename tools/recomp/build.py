@@ -328,7 +328,12 @@ def android_nod(clang_dir):
     return lib, os.path.join(src, "nod-ffi", "include")
 
 
-def build_android(common, boot, install, public):
+def build_android(common, boot, install, public, train=False):
+    # Profile-guided, as on Windows: --pgo-train makes an instrumented app
+    # in android_train. Installed and played (the park, a battle, a
+    # minigame), it writes pokepark.profraw to the app's own files every ten
+    # seconds; llvm-profdata merge makes that into pgo/android.profdata,
+    # which every later build is made with.
     import concurrent.futures
     import zipfile
     sdk = android_sdk()
@@ -344,7 +349,14 @@ def build_android(common, boot, install, public):
         sys.exit("android: the SDK has no build tools or platform")
     vulkan_shaders(os.path.join(ndk, "shader-tools", host, "glslc" + exe))
     nod_lib, nod_inc = android_nod(os.path.dirname(clang))
-    out = os.path.join(OUT, "android")
+    out = os.path.join(OUT, "android_train" if train else "android")
+    profile = os.path.join(OUT, "pgo", "android.profdata")
+    pgo_flags = []
+    if train:
+        pgo_flags = ["-fprofile-generate", "-DRECOMP_PROFILE"]
+    elif os.path.exists(profile):
+        pgo_flags = [f"-fprofile-use={profile}"]
+        print("android: with the profile " + profile)
     objdir = os.path.join(out, "obj")
     os.makedirs(objdir, exist_ok=True)
     srcs = common + [s for s in boot if not s.endswith("_win32.c") and not s.endswith("gl_backend.c")]
@@ -352,7 +364,8 @@ def build_android(common, boot, install, public):
     inc = ["-I" + os.path.join(ROOT, "recomp", d) for d in ("runtime", "gpu")] + \
           ["-I" + GEN, "-I" + os.path.join(ROOT, "src"), "-I" + glue, "-I" + nod_inc]
     defs = [f"-D{d}" for d in DEFINES if d != "RECOMP_DEBUG_MENU"] + ["-DRECOMP_VULKAN"]
-    flags = [f"--target=aarch64-linux-android{ANDROID_API}", "-O2", "-fPIC", "-std=gnu11", "-w", "-g"] + inc + defs
+    flags = [f"--target=aarch64-linux-android{ANDROID_API}", "-O2", "-fPIC", "-fvisibility=hidden", "-flto=thin", "-std=gnu11", "-w",
+             "-g"] + pgo_flags + inc + defs
     shaders = os.path.join(GEN, "vk_shaders.h")
 
     def obj_of(s):
@@ -360,7 +373,8 @@ def build_android(common, boot, install, public):
 
     def needs(s):
         o = obj_of(s)
-        return stale(s, o) or (s.endswith("vk_backend.c") and os.path.getmtime(shaders) > os.path.getmtime(o))
+        return stale(s, o) or (not train and pgo_flags and stale(profile, o)) or \
+            (s.endswith("vk_backend.c") and os.path.getmtime(shaders) > os.path.getmtime(o))
 
     todo = [s for s in srcs if needs(s)]
     print(f"android: compiling {len(todo)} of {len(srcs)} files")
@@ -381,8 +395,10 @@ def build_android(common, boot, install, public):
     os.makedirs(os.path.dirname(lib), exist_ok=True)
     # native_app_glue's entry point is only referred to by the activity,
     # by name. 16 KB pages, as newer phones have.
-    subprocess.check_call([clang, f"--target=aarch64-linux-android{ANDROID_API}", "-shared", "-o", lib,
-                           "-u", "ANativeActivity_onCreate", "-Wl,-z,max-page-size=16384"] +
+    subprocess.check_call([clang, f"--target=aarch64-linux-android{ANDROID_API}", "-shared", "-flto=thin", "-O2"] + pgo_flags +
+                          ["-o", lib, "-u", "ANativeActivity_onCreate", "-Wl,-z,max-page-size=16384",
+                           # With a profile, NDK 30's lld crashed with a job for every core.
+                           "-Wl,--thinlto-jobs=4"] +
                           [obj_of(s) for s in srcs] + [nod_lib, "-landroid", "-llog", "-laaudio", "-ljnigraphics",
                                                        "-lz", "-ldl", "-lm"])  # zlib: nod's
     # The activity's Java (PokeParkActivity.java), as classes.dex.
@@ -452,7 +468,7 @@ def main():
     ap.add_argument("--release", action="store_true", help="whole-program optimization (MSVC /GL with /LTCG)")
     ap.add_argument("--pgo", action="store_true",
                     help="with --release: optimize the boot program with a profile of a run through the park")
-    ap.add_argument("--pgo-train", action="store_true", help="with --pgo: make a new profile")
+    ap.add_argument("--pgo-train", action="store_true", help="with --pgo: make a new profile; with --android: an instrumented app to make one with")
     ap.add_argument("--no-trace", action="store_true",
                     help="without the trace of recent calls (RECOMP_TRACE) kept for crash reports and RECOMP_CALLS")
     ap.add_argument("--public", action="store_true",
@@ -499,7 +515,7 @@ def main():
     headers = (glob.glob(os.path.join(ROOT, "recomp", "runtime", "*.h")) + glob.glob(os.path.join(ROOT, "recomp", "gpu", "*.h")) +
                [os.path.join(GEN, "recomp_funcs.h")])
     newest = max(os.path.getmtime(h) for h in headers if os.path.exists(h))
-    objs = (glob.glob(os.path.join(OUT, "android", "obj", "*.o")) if args.android else
+    objs = (glob.glob(os.path.join(OUT, "android*", "obj", "*.o")) if args.android else
             glob.glob(os.path.join(OBJ, "**", "*.o*"), recursive=True))
     for o in objs:
         if os.path.getmtime(o) < newest:
@@ -507,7 +523,7 @@ def main():
     if args.android:
         # Its settings are the Options tab's alone, as in public builds.
         build_android(common, sorted(glob.glob(os.path.join(ROOT, "recomp", "boot", "*.c")) +
-                                     glob.glob(os.path.join(ROOT, "recomp", "gpu", "*.c"))), args.install, args.public)
+                                     glob.glob(os.path.join(ROOT, "recomp", "gpu", "*.c"))), args.install, args.public, args.pgo_train)
         return
     if os.name == "nt":
         build_msvc(common, TARGETS, args.opt or "/O2")

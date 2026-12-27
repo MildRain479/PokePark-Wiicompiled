@@ -342,6 +342,21 @@ uint64_t ppc_timebase(void) {
         mode = TSC;
     }
 #else
+#ifdef __aarch64__
+    /* The CPU's own counter, a few cycles to read. The game asks at every
+     * point an interrupt could be taken, and each call into the graphics
+     * device is timed: through clock_gettime that was 7% of its thread. */
+    static uint64_t scale; /* time-base ticks a count, 32.32 */
+    uint64_t count;
+    if (!scale) {
+        uint64_t hz;
+        __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
+        scale = (60750000ull << 32) / hz;
+    }
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(count));
+    ticks = (uint64_t)((unsigned __int128)count * scale >> 32) - sPausedTicks;
+    return ticks;
+#endif
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     ticks = (uint64_t)ts.tv_sec * 60750000ull + (uint64_t)ts.tv_nsec * 60750000ull / 1000000000ull - sPausedTicks;

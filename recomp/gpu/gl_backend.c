@@ -17,7 +17,7 @@
  *   RECOMP_GX_DUMP=<dir>       write presented frames as BMP files
  *   RECOMP_GX_DUMP_EVERY=n     ...every nth frame (default 30)
  *   RECOMP_GX_DUMP_FROM=n      ...from the nth on (default 0)
- *   RECOMP_GL_PRESENT=swapbuffers  present with SwapBuffers, not DXGI (see "Presenting")
+ *   RECOMP_GL_PRESENT=swapbuffers  present with SwapBuffers, or dxgi: through DXGI (see "Presenting")
  *   RECOMP_GL_DEBUG=1          debug context, printing the driver's error messages */
 #include <math.h>
 #include <stdio.h>
@@ -56,6 +56,7 @@ typedef ptrdiff_t GLintptr;
 #define GL_DRAW_FRAMEBUFFER 0x8CA9
 #define GL_RENDERBUFFER 0x8D41
 #define GL_COLOR_ATTACHMENT0 0x8CE0
+#define GL_FRAMEBUFFER_COMPLETE 0x8CD5
 #define GL_DEPTH_ATTACHMENT 0x8D00
 #define GL_DEPTH_COMPONENT24 0x81A6
 #define GL_TEXTURE0 0x84C0
@@ -112,6 +113,7 @@ typedef ptrdiff_t GLintptr;
     X(void, glBindRenderbuffer, (GLenum, GLuint)) \
     X(void, glRenderbufferStorage, (GLenum, GLenum, GLsizei, GLsizei)) \
     X(void, glRenderbufferStorageMultisample, (GLenum, GLsizei, GLenum, GLsizei, GLsizei)) \
+    X(GLenum, glCheckFramebufferStatus, (GLenum)) \
     X(void, glDeleteRenderbuffers, (GLsizei, const GLuint*)) \
     X(void, glDeleteFramebuffers, (GLsizei, const GLuint*)) \
     X(void, glBlitFramebuffer, (GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum)) \
@@ -133,10 +135,17 @@ static void gl_forget(void);
  * watching), every present took 110 ms and the game ran at 7 fps. */
 static BOOL(WINAPI* pSwapInterval)(int);
 
+/* The driver can't run this renderer: what's wrong logged, and the player
+ * told. */
+static void gl_failed(const char* fmt, const char* what) {
+    fprintf(stderr, fmt, what);
+    gpu_fatal("The graphics driver's OpenGL can't draw the game, so PokePark has to close. Updating the driver may help.", 1);
+}
+
 static void load_gl(void) {
 #define LOAD(ret, name, args) \
     p_##name = (PFN_##name)wglGetProcAddress(#name); \
-    if (!p_##name) { fprintf(stderr, "gl: missing %s\n", #name); exit(1); }
+    if (!p_##name) { gl_failed("gl: missing %s\n", #name); }
     GL_FUNCS(LOAD)
 #undef LOAD
 }
@@ -445,8 +454,7 @@ static GLuint compile(GLenum type, const char* src) {
     if (!ok) {
         char log[4096];
         p_glGetShaderInfoLog(s, sizeof(log), NULL, log);
-        fprintf(stderr, "gl: shader error:\n%s\n", log);
-        exit(1);
+        gl_failed("gl: shader error:\n%s\n", log);
     }
     return s;
 }
@@ -465,8 +473,7 @@ static void build_program(void) {
     if (!ok) {
         char log[4096];
         p_glGetProgramInfoLog(sProgram, sizeof(log), NULL, log);
-        fprintf(stderr, "gl: link error:\n%s\n", log);
-        exit(1);
+        gl_failed("gl: link error:\n%s\n", log);
     }
     p_glUseProgram(sProgram);
     for (i = 0; i < 8; i++) {
@@ -587,8 +594,7 @@ static void build_copy_program(void) {
     if (!ok) {
         char log[4096];
         p_glGetProgramInfoLog(sCopyProgram, sizeof(log), NULL, log);
-        fprintf(stderr, "gl: link error:\n%s\n", log);
-        exit(1);
+        gl_failed("gl: link error:\n%s\n", log);
     }
     p_glUseProgram(sCopyProgram);
     p_glUniform1i(p_glGetUniformLocation(sCopyProgram, "u_efb"), 0);
@@ -629,8 +635,7 @@ static void build_overlay_program(void) {
     if (!ok) {
         char log[4096];
         p_glGetProgramInfoLog(sOverlayProgram, sizeof(log), NULL, log);
-        fprintf(stderr, "gl: link error:\n%s\n", log);
-        exit(1);
+        gl_failed("gl: link error:\n%s\n", log);
     }
     p_glUseProgram(sOverlayProgram);
     p_glUniform1i(p_glGetUniformLocation(sOverlayProgram, "u_image"), 0);
@@ -745,8 +750,12 @@ static void resolve(void) {
  * it was into the window, then flipped into the shared texture (D3D's
  * row 0 is the top) and copied to the back buffer.
  *
- * Without the extension, or with RECOMP_GL_PRESENT=swapbuffers, the
- * context moves to the game's window and SwapBuffers presents it. */
+ * Without the extension, where a texture can't be shared (dx_shares), on
+ * Intel's driver, or with RECOMP_GL_PRESENT=swapbuffers, the context moves
+ * to the game's window and SwapBuffers presents it. Intel's driver wants
+ * textures shared another way (by share handles, as mpv's
+ * context_dxinterop.c says), and what made SwapBuffers unsafe is
+ * NVIDIA's; RECOMP_GL_PRESENT=dxgi presents through DXGI there too. */
 
 typedef HANDLE(WINAPI* PFN_wglDXOpenDeviceNV)(void*);
 typedef HANDLE(WINAPI* PFN_wglDXRegisterObjectNV)(HANDLE, void*, GLuint, GLenum, GLenum);
@@ -764,6 +773,41 @@ static ID3D11Texture2D* sShared; /* the picture, written by GL */
 static HANDLE sInteropDev, sInterop;
 static GLuint sWinColor, sSharedFbo, sSharedColor;
 static int sChainW, sChainH, sTearing;
+
+/* Whether GL can draw into a texture of sD3d's: asked before there's a
+ * swapchain, as with one the window can't go back to SwapBuffers. */
+static int dx_shares(void) {
+    D3D11_TEXTURE2D_DESC t;
+    ID3D11Texture2D* tex;
+    GLuint rb, fbo;
+    HANDLE h;
+    int ok = 0;
+    memset(&t, 0, sizeof(t));
+    t.Width = t.Height = 64;
+    t.MipLevels = t.ArraySize = 1;
+    t.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    t.SampleDesc.Count = 1;
+    t.Usage = D3D11_USAGE_DEFAULT;
+    t.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    if (FAILED(ID3D11Device_CreateTexture2D(sD3d, &t, NULL, &tex))) return 0;
+    p_glGenRenderbuffers(1, &rb);
+    h = p_wglDXRegisterObjectNV(sInteropDev, tex, rb, GL_RENDERBUFFER, WGL_ACCESS_WRITE_DISCARD_NV);
+    if (h) {
+        if (p_wglDXLockObjectsNV(sInteropDev, 1, &h)) {
+            p_glGenFramebuffers(1, &fbo);
+            p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+            p_glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rb);
+            ok = p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+            p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            p_glDeleteFramebuffers(1, &fbo);
+            p_wglDXUnlockObjectsNV(sInteropDev, 1, &h);
+        }
+        p_wglDXUnregisterObjectNV(sInteropDev, h);
+    }
+    p_glDeleteRenderbuffers(1, &rb);
+    ID3D11Texture2D_Release(tex);
+    return ok;
+}
 
 /* Sets up presenting through DXGI; 0 if it can't be. The D3D11 device
  * must be on the GL context's adapter: the first adapter the interop
@@ -804,6 +848,12 @@ static int dx_init(void) {
     }
     if (!sInteropDev || FAILED(IDXGIFactory1_QueryInterface(f1, &IID_IDXGIFactory2, (void**)&f2))) {
         fprintf(stderr, "gl: no D3D11 device the GL context can share with\n");
+        IDXGIFactory1_Release(f1);
+        return 0;
+    }
+    if (!dx_shares()) {
+        fprintf(stderr, "gl: D3D11 textures can't be shared with GL\n");
+        IDXGIFactory2_Release(f2);
         IDXGIFactory1_Release(f1);
         return 0;
     }
@@ -913,7 +963,9 @@ static void dump_shared(const char* path) {
         if ((f = fopen(path, "wb")) != NULL) {
             uint8_t hdr[54] = {'B', 'M'};
             uint8_t* row = (uint8_t*)malloc((size_t)t.Width * 4);
-            UINT x, y;
+            UINT x, y, k = (UINT)gx_dump_shrink();
+            t.Width /= k;
+            t.Height /= k;
             *(uint32_t*)(hdr + 2) = 54 + t.Width * t.Height * 4;
             hdr[10] = 54;
             hdr[14] = 40;
@@ -923,8 +975,8 @@ static void dump_shared(const char* path) {
             hdr[28] = 32;
             fwrite(hdr, 1, 54, f);
             for (y = 0; y < t.Height; y++) {
-                const uint8_t* px = (const uint8_t*)m.pData + (size_t)y * m.RowPitch;
-                for (x = 0; x < t.Width; x++) {
+                const uint8_t* px = (const uint8_t*)m.pData + (size_t)y * k * m.RowPitch;
+                for (x = 0; x < t.Width; x++, px += 4 * (k - 1)) {
                     row[x * 4] = px[x * 4 + 2];
                     row[x * 4 + 1] = px[x * 4 + 1];
                     row[x * 4 + 2] = px[x * 4];
@@ -1017,6 +1069,7 @@ static int gl_init(void) {
     PIXELFORMATDESCRIPTOR pfd;
     HGLRC rc;
     const char* v;
+    int dxgi;
     uint32_t white = 0xFFFFFFFF;
     sPixelAspect = win_pixel_aspect();
     sDumpDir = getenv("RECOMP_GX_DUMP");
@@ -1044,7 +1097,8 @@ static int gl_init(void) {
     if ((v = getenv("RECOMP_GL_DEBUG")) && *v && *v != '0') rc = debug_context(rc);
     load_gl();
     v = getenv("RECOMP_GL_PRESENT");
-    if (!(v && strcmp(v, "swapbuffers") == 0) && dx_init()) {
+    dxgi = v && *v ? strcmp(v, "swapbuffers") != 0 : !strstr((const char*)glGetString(GL_VENDOR), "Intel");
+    if (dxgi && dx_init()) {
         fprintf(stderr, "gl: presenting through DXGI (flip model%s)\n", sTearing ? ", tearing allowed" : "");
     } else {
         /* SwapBuffers on the game's window: the context moves there. */

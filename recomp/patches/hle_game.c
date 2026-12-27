@@ -197,6 +197,19 @@ static uint64_t draw_period(void) {
     return sFrameRate >= 60 && sScenePeriod > one ? one : sScenePeriod;
 }
 
+/* Clock 0 starts with an OSAlarm: its next time at 8, on the system's clock
+ * (the time base and the offset at 0x800030D8). */
+#define CLOCK_PERIOD 0x38
+#define CLOCK_RUNNING 0x6C
+#define ALARM_FIRE 0x08
+static uint64_t ld64(uint32_t a) { return (uint64_t)LD32(a) << 32 | LD32(a + 4); }
+
+uint64_t hle_update_clock_due(void) {
+    uint64_t one = step_ticks(step_const());
+    if (!LD8(CLOCKS + CLOCK_RUNNING) || ld64(CLOCKS + CLOCK_PERIOD) != one) return 0;
+    return ld64(CLOCKS + ALARM_FIRE) - ld64(0x800030D8u);
+}
+
 /* void set_frame_limit(Clocks*, int clock, u64 period) */
 void f_8000BE20(ppc_t* c) {
     if (c->r[4] == 1) {

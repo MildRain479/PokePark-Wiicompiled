@@ -98,6 +98,10 @@ void gx_canvas_rect(int mx, int my, int* x, int* y, int* w, int* h);
  * (gx_frames.c). */
 int gx_wanted_scale(int h);
 
+/* RECOMP_GX_DUMP_SHRINK=<n>: dumped frames keep every nth pixel each way
+ * (gx_frames.c), else 1. */
+int gx_dump_shrink(void);
+
 /* Whether this device's Vulkan can run the game, with no window yet
  * (vk_backend.c): 1, or 0 with what's missing in why, for the player. */
 int vk_check(char* why, size_t n);
@@ -108,6 +112,13 @@ const char* vk_why(void);
 /* Tells the player why the game can't go on, and waits for them to close
  * it (window_android.c); from any thread. Doesn't return. */
 void android_fatal(const char* msg);
+#endif
+
+#ifdef _WIN32
+/* Tells the player why drawing can't go on, and closes the game
+ * (gx_frames.c); from any thread. try_other: the next start draws with the
+ * other renderer. */
+__declspec(noreturn) void gpu_fatal(const char* msg, int try_other);
 #endif
 
 /* Window (window_win32.c). */

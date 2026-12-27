@@ -33,7 +33,8 @@
  *
  * Environment:
  *   RECOMP_VK_VALIDATE=1       the validation layers (Vulkan SDK), printing what they find
- *   RECOMP_VK_GENERAL=1        only the general TEV shader, none made for a setup */
+ *   RECOMP_VK_GENERAL=1        only the general TEV shader, none made for a setup
+ *   RECOMP_VK_FAIL=<n>         the GPU as if lost at frame n, to test what the player is told */
 #include <math.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -185,12 +186,31 @@ static VkPhysicalDeviceLimits sLimits;
 static VkQueryPool sTimes;
 static double sTimeTotal, sTimeWorst;
 static unsigned sTimeFrames, sTimeSlow;
+/* A call failed: the game can't go on. (A lost device: the driver stopped
+ * or reset the GPU, or was updated.) */
+static void vk_failed(const char* call, VkResult r, int line) {
+    fprintf(stderr, "vulkan: %s failed (%d) at line %d\n", call, (int)r, line);
+#ifdef _WIN32
+    {
+        char msg[256];
+        if (r == VK_ERROR_DEVICE_LOST)
+            snprintf(msg, sizeof(msg), "The graphics driver stopped responding, so PokePark has to close.");
+        else if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY)
+            snprintf(msg, sizeof(msg), "There isn't enough graphics memory left, so PokePark has to close.");
+        else
+            snprintf(msg, sizeof(msg), "The graphics driver reported an error (%d), so PokePark has to close.", (int)r);
+        gpu_fatal(msg, 1);
+    }
+#else
+    exit(1);
+#endif
+}
+
 #define CHECK(call)                                                                                 \
     do {                                                                                            \
         VkResult r_ = (call);                                                                       \
         if (r_ != VK_SUCCESS) {                                                                     \
-            fprintf(stderr, "vulkan: %s failed (%d) at line %d\n", #call, (int)r_, __LINE__);       \
-            exit(1);                                                                                \
+            vk_failed(#call, r_, __LINE__);                                                         \
         }                                                                                           \
     } while (0)
 
@@ -236,7 +256,7 @@ static uint32_t mem_type(uint32_t bits, VkMemoryPropertyFlags want) {
         }
     }
     fprintf(stderr, "vulkan: no memory type %08X of %08X\n", (unsigned)want, bits);
-    exit(1);
+    vk_failed("memory_type", VK_ERROR_FEATURE_NOT_PRESENT, __LINE__);
 }
 
 static void free_insert(Block* b, int at, VkDeviceSize off, VkDeviceSize size) {
@@ -309,7 +329,7 @@ static Alloc mem_alloc(VkMemoryRequirements req, VkMemoryPropertyFlags want, int
     if (at == sBlockCount) sBlockCount++;
     if (!carve(at, &req, &a)) {
         fprintf(stderr, "vulkan: allocation of %llu failed\n", (unsigned long long)req.size);
-        exit(1);
+        vk_failed("vkAllocateMemory", VK_ERROR_OUT_OF_DEVICE_MEMORY, __LINE__);
     }
     return a;
 }
@@ -630,7 +650,9 @@ typedef struct Slot {
     VkDeviceSize staging_peak; /* the most staging a frame used lately */
     unsigned frames;
     VkDescriptorSet set; /* the data buffer, for the shaders */
+    int prep; /* PREP_*: whether the submitting thread readies it (Android) */
 } Slot;
+enum { PREP_NONE, PREP_WANTED, PREP_DONE };
 static Slot sSlots[SLOTS];
 static Slot* S; /* the one being recorded */
 static int sSlot;
@@ -1259,52 +1281,89 @@ static Buffer sReadback2; /* sBottom, for RECOMP_GX_DUMP */
 #define SUBOPTIMAL_IS_EXPECTED 0
 #endif
 
-/* On Android vkQueuePresentKHR waits a while in the driver (2 to 3 ms a
- * frame on an Adreno 830, a fifth of the game's thread at 120 fps), so
- * there it's called on a thread of its own. The queue and the swapchain
- * are used by one thread at a time: the game's waits for the last present
- * to be done (present_done) before it uses either again, which by then
- * it nearly always is. */
+/* On Android a frame is ended, submitted and presented on a thread of its
+ * own: vkQueuePresentKHR waits a while in the driver (2 to 3 ms a frame on
+ * an Adreno 830, a fifth of the game's thread at 120 fps), and ending the
+ * command buffers and resetting old ones take the driver most of a
+ * millisecond on a core kept to a low clock. The queue and the swapchain
+ * are used by one thread at a time: the game's waits for the last frame to
+ * be presented (present_done) before it uses either again, which by then
+ * it nearly always is. After that the thread readies the slot after the
+ * next (prep): waits for its fence and resets its commands. begin_slot
+ * waits for that, a frame later. */
 #ifdef __ANDROID__
 static pthread_mutex_t sPresentLock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t sPresentWake = PTHREAD_COND_INITIALIZER;
 static int sPresentStarted, sPresentPending;
 static uint32_t sPresentImage, sPresentImage2; /* the second ~0u if none */
+static Slot *sPresentSlot, *sPresentPrep;      /* the frame's, and the one to ready after it, or NULL */
+
+void android_leave_fast_cores(void); /* window_android.c */
 
 static void* present_thread(void* arg) {
     (void)arg;
+    android_leave_fast_cores();
     pthread_mutex_lock(&sPresentLock);
     for (;;) {
         VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
-        VkResult r;
+        VkSubmitInfo si[2] = {{VK_STRUCTURE_TYPE_SUBMIT_INFO}, {VK_STRUCTURE_TYPE_SUBMIT_INFO}};
+        const VkPipelineStageFlags stages[2] = {VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT};
+        VkCommandBuffer cbs[2];
+        VkSwapchainKHR chains[2];
+        VkSemaphore rendered[2], got[2];
+        uint32_t images[2], n = 1;
+        VkResult results[2] = {VK_SUCCESS, VK_SUCCESS};
+        Slot *slot, *prep;
         while (!sPresentPending) pthread_cond_wait(&sPresentWake, &sPresentLock);
         pthread_mutex_unlock(&sPresentLock);
-        VkSwapchainKHR chains[2];
-        VkSemaphore waits[2];
-        uint32_t images[2];
-        VkResult results[2] = {VK_SUCCESS, VK_SUCCESS};
+        slot = sPresentSlot;
+        prep = sPresentPrep;
         chains[0] = sChain;
-        waits[0] = sRendered[sPresentImage];
+        rendered[0] = sRendered[sPresentImage];
+        got[0] = slot->acquired;
         images[0] = sPresentImage;
-        pi.swapchainCount = 1;
         if (sPresentImage2 != ~0u) {
             chains[1] = sChain2;
-            waits[1] = sRendered2[sPresentImage2];
+            rendered[1] = sRendered2[sPresentImage2];
+            got[1] = slot->acquired2;
             images[1] = sPresentImage2;
-            pi.swapchainCount = 2;
+            n = 2;
         }
-        pi.waitSemaphoreCount = pi.swapchainCount;
-        pi.pWaitSemaphores = waits;
+        CHECK(vkEndCommandBuffer(slot->up));
+        CHECK(vkEndCommandBuffer(slot->cb));
+        CHECK(vkEndCommandBuffer(slot->out));
+        cbs[0] = slot->up;
+        cbs[1] = slot->cb;
+        si[0].commandBufferCount = 2;
+        si[0].pCommandBuffers = cbs;
+        /* The copy to the swapchain's image is a batch of its own, as in
+         * end_slot. */
+        si[1].commandBufferCount = 1;
+        si[1].pCommandBuffers = &slot->out;
+        si[1].waitSemaphoreCount = si[1].signalSemaphoreCount = n;
+        si[1].pWaitSemaphores = got;
+        si[1].pWaitDstStageMask = stages;
+        si[1].pSignalSemaphores = rendered;
+        CHECK(vkQueueSubmit(sQueue, 2, si, slot->fence));
+        pi.swapchainCount = pi.waitSemaphoreCount = n;
+        pi.pWaitSemaphores = rendered;
         pi.pSwapchains = chains;
         pi.pImageIndices = images;
         pi.pResults = results;
-        r = vkQueuePresentKHR(sQueue, &pi);
-        (void)r;
+        vkQueuePresentKHR(sQueue, &pi);
         pthread_mutex_lock(&sPresentLock);
         if (results[0] == VK_ERROR_OUT_OF_DATE_KHR) sChainStale = 1;
-        if (pi.swapchainCount == 2 && results[1] < 0) sChain2Stale = 1;
+        if (n == 2 && results[1] < 0) sChain2Stale = 1;
         sPresentPending = 0;
         pthread_cond_broadcast(&sPresentWake);
+        if (prep) {
+            pthread_mutex_unlock(&sPresentLock);
+            if (prep->serial) CHECK(vkWaitForFences(sDev, 1, &prep->fence, VK_TRUE, UINT64_MAX));
+            CHECK(vkResetCommandPool(sDev, prep->pool, 0));
+            pthread_mutex_lock(&sPresentLock);
+            prep->prep = PREP_DONE;
+            pthread_cond_broadcast(&sPresentWake);
+        }
     }
     return NULL;
 }
@@ -1315,7 +1374,9 @@ static void present_done(void) {
     pthread_mutex_unlock(&sPresentLock);
 }
 
-static void present_later(uint32_t image, uint32_t image2) {
+/* Slot s ended, submitted and presented to the images, then prep readied,
+ * on that thread; the last frame must be presented (present_done). */
+static void present_later(Slot* s, Slot* prep, uint32_t image, uint32_t image2) {
     if (!sPresentStarted) {
         pthread_t t;
         pthread_create(&t, NULL, present_thread, NULL);
@@ -1323,14 +1384,29 @@ static void present_later(uint32_t image, uint32_t image2) {
         sPresentStarted = 1;
     }
     pthread_mutex_lock(&sPresentLock);
+    sPresentSlot = s;
+    sPresentPrep = prep;
+    prep->prep = PREP_WANTED;
     sPresentImage = image;
     sPresentImage2 = image2;
     sPresentPending = 1;
     pthread_cond_broadcast(&sPresentWake);
     pthread_mutex_unlock(&sPresentLock);
 }
+
+/* Whether slot s was readied there, waiting for it if it's being. */
+static int slot_readied(Slot* s) {
+    int done;
+    pthread_mutex_lock(&sPresentLock);
+    while (s->prep == PREP_WANTED) pthread_cond_wait(&sPresentWake, &sPresentLock);
+    done = s->prep == PREP_DONE;
+    s->prep = PREP_NONE;
+    pthread_mutex_unlock(&sPresentLock);
+    return done;
+}
 #else
 static void present_done(void) {}
+static int slot_readied(Slot* s) { return (void)s, 0; }
 #endif
 
 static void wait_idle(void) {
@@ -1418,8 +1494,10 @@ static void write_bmp(const char* path, const uint8_t* rgba, int w, int h) {
     FILE* f = fopen(path, "wb");
     uint8_t hdr[54] = {'B', 'M'};
     uint8_t* row;
-    int x, y;
+    int x, y, k = gx_dump_shrink(), stride = w;
     if (!f) return;
+    w /= k;
+    h /= k;
     *(uint32_t*)(hdr + 2) = (uint32_t)(54 + w * h * 4);
     hdr[10] = 54;
     hdr[14] = 40;
@@ -1430,8 +1508,8 @@ static void write_bmp(const char* path, const uint8_t* rgba, int w, int h) {
     fwrite(hdr, 1, 54, f);
     row = (uint8_t*)malloc((size_t)w * 4);
     for (y = 0; y < h; y++) {
-        const uint8_t* px = rgba + (size_t)y * w * 4;
-        for (x = 0; x < w; x++) {
+        const uint8_t* px = rgba + (size_t)y * k * stride * 4;
+        for (x = 0; x < w; x++, px += 4 * (k - 1)) {
             row[x * 4] = px[x * 4 + 2];
             row[x * 4 + 1] = px[x * 4 + 1];
             row[x * 4 + 2] = px[x * 4];
@@ -1453,10 +1531,15 @@ uint64_t g_gpu_wait_ticks;
 
 static void begin_slot(void) {
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    int i;
+    int i, readied;
+    {
+        uint64_t t0 = ppc_timebase();
+        readied = slot_readied(S);
+        g_gpu_wait_ticks += ppc_timebase() - t0;
+    }
     if (S->serial) {
         uint64_t t0 = ppc_timebase();
-        CHECK(vkWaitForFences(sDev, 1, &S->fence, VK_TRUE, UINT64_MAX));
+        if (!readied) CHECK(vkWaitForFences(sDev, 1, &S->fence, VK_TRUE, UINT64_MAX));
         g_gpu_wait_ticks += ppc_timebase() - t0;
         CHECK(vkResetFences(sDev, 1, &S->fence));
         if (S->serial > sDone) sDone = S->serial;
@@ -1496,7 +1579,7 @@ static void begin_slot(void) {
         }
         *d = sDead[--sDeadCount];
     }
-    CHECK(vkResetCommandPool(sDev, S->pool, 0));
+    if (!readied) CHECK(vkResetCommandPool(sDev, S->pool, 0));
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     CHECK(vkBeginCommandBuffer(S->up, &bi));
     CHECK(vkBeginCommandBuffer(S->cb, &bi));
@@ -1541,6 +1624,20 @@ static void end_slot(int acquired, uint32_t image, int dump, int dw, int dh) {
         sArenaCopied = 0;
     }
     if (sTimes) vkCmdWriteTimestamp(S->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, sTimes, (uint32_t)sSlot * 2 + 1);
+#ifdef __ANDROID__
+    if (acquired && !dump) {
+        uint64_t t0 = ppc_timebase();
+        present_done();
+        g_gpu_wait_ticks += ppc_timebase() - t0;
+        S->serial = sSerial++;
+        present_later(S, &sSlots[(sSlot + 2) % SLOTS], image, sAcquired2 ? sImage2 : ~0u);
+        sAcquired2 = 0;
+        sSlot = (sSlot + 1) % SLOTS;
+        S = &sSlots[sSlot];
+        begin_slot();
+        return;
+    }
+#endif
     CHECK(vkEndCommandBuffer(S->up));
     CHECK(vkEndCommandBuffer(S->cb));
     cbs[0] = S->up;
@@ -1568,23 +1665,26 @@ static void end_slot(int acquired, uint32_t image, int dump, int dw, int dh) {
         present_done();
         g_gpu_wait_ticks += ppc_timebase() - t0;
     }
+    {
+        /* RECOMP_VK_FAIL=<n>: the GPU as if lost at frame n. */
+        static int at = -1;
+        if (at < 0) at = getenv("RECOMP_VK_FAIL") ? atoi(getenv("RECOMP_VK_FAIL")) : 0;
+        if (at && sSerial >= (uint64_t)at) vk_failed("RECOMP_VK_FAIL", VK_ERROR_DEVICE_LOST, __LINE__);
+    }
     CHECK(vkQueueSubmit(sQueue, acquired ? 2 : 1, si, S->fence));
     S->serial = sSerial++;
-#ifdef __ANDROID__
-    if (acquired) present_later(image, sAcquired2 ? sImage2 : ~0u);
-#else
     if (acquired) {
         VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+        VkSwapchainKHR chains[2] = {sChain, sChain2};
+        uint32_t images[2] = {image, sImage2};
         VkResult r;
-        pi.waitSemaphoreCount = 1;
-        pi.pWaitSemaphores = &sRendered[image];
-        pi.swapchainCount = 1;
-        pi.pSwapchains = &sChain;
-        pi.pImageIndices = &image;
+        pi.waitSemaphoreCount = pi.swapchainCount = sAcquired2 ? 2 : 1;
+        pi.pWaitSemaphores = signals;
+        pi.pSwapchains = chains;
+        pi.pImageIndices = images;
         r = vkQueuePresentKHR(sQueue, &pi);
-        if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) sChainStale = 1;
+        if (r == VK_ERROR_OUT_OF_DATE_KHR || (r == VK_SUBOPTIMAL_KHR && !SUBOPTIMAL_IS_EXPECTED)) sChainStale = 1;
     }
-#endif
     if (dump) {
         char path[512];
         CHECK(vkWaitForFences(sDev, 1, &S->fence, VK_TRUE, UINT64_MAX));
@@ -1609,6 +1709,7 @@ static void upload(VkCommandBuffer cb, Tex* t, int width, int height, int levels
 
 /* What's missing, for the player, when no GPU will do (pick_gpu). */
 static char sWhy[512];
+static VkBool32 sDynamicTex; /* whether shaders may index the array of textures by a variable */
 static int sCheckOnly; /* vk_check: no surface */
 const char* vk_why(void) { return sWhy; }
 
@@ -1676,6 +1777,7 @@ static int pick_gpu(void) {
             sLimits = p.limits;
             sMaxAniso = f.features.samplerAnisotropy ? p.limits.maxSamplerAnisotropy : 0;
             sBc = f.features.textureCompressionBC;
+            sDynamicTex = f.features.shaderSampledImageArrayDynamicIndexing;
         }
     }
     if (best == ~0u) return 0;
@@ -1832,6 +1934,8 @@ static int make_device(void) {
     f13.synchronization2 = VK_TRUE;
     f13.shaderDemoteToHelperInvocation = VK_TRUE; /* discard (the alpha test) compiles to it */
     f.features.samplerAnisotropy = sMaxAniso > 0 ? VK_TRUE : VK_FALSE;
+    f.features.textureCompressionBC = sBc;
+    f.features.shaderSampledImageArrayDynamicIndexing = sDynamicTex; /* textures[pc.tex[m]] */
     ci.pNext = &f;
     ci.queueCreateInfoCount = 1;
     ci.pQueueCreateInfos = &qi;
@@ -2513,6 +2617,7 @@ static void* spec_thread(void* arg) {
 #ifdef __ANDROID__
     /* Below the game thread, which is kept to the fastest core: at the same
      * priority, a pipeline being made there held it up by 15 ms. */
+    android_leave_fast_cores();
     setpriority(PRIO_PROCESS, 0, 10);
 #endif
     for (;;) {

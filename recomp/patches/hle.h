@@ -31,6 +31,9 @@ enum { HLE_TIMER_AUDIO = 0, HLE_TIMER_PAD = 1 };
 
 /* The emulated video refresh rate (RECOMP_VI_HZ, default 60). */
 double hle_vi_hz(void);
+/* When the clock the game's updates run by next ticks, as a time base value,
+ * or 0 if it isn't running at the refresh rate (hle_game.c). */
+uint64_t hle_update_clock_due(void);
 
 /* What remote 0 had held at its last read (HOST_PAD_*). */
 uint32_t hle_wpad_held(void);

@@ -43,8 +43,11 @@ disc_result disc_check_id(const char* id, int revision, char* msg, size_t n) {
         return DISC_WRONG_GAME;
     }
     if (id[3] != 'E') {
-        snprintf(msg, n, "That's %s of PokePark Wii (%.6s). This needs the USA release, R8AE01.", region_name(id[3]),
-                 id);
+        int n0 = snprintf(msg, n, "That's %s of PokePark Wii (%.6s). The game runs from the USA release, R8AE01: choose "
+                                  "that one first.", region_name(id[3]), id);
+        /* What langpack.c takes. */
+        if ((id[3] == 'P' || id[3] == 'J') && n0 > 0 && (size_t)n0 < n)
+            snprintf(msg + n0, n - (size_t)n0, " This disc can then add its languages, with Language pack in Options.");
         return DISC_WRONG_REGION;
     }
     if (revision != 0) {

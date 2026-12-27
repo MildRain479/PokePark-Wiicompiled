@@ -116,7 +116,10 @@ static int sHaveFastCores;
 /* The fastest cores alone (the prime ones): on a Snapdragon 8 Gen 2 the
  * next fastest run at 88% of the prime core's clock but do far less work
  * per clock. */
-static void keep_to_fast_cores(void) {
+static long sTopKhz;
+static int sFastCount;
+
+static void find_fast_cores(void) {
     cpu_set_t set;
     long max[CPU_SETSIZE], top = 0;
     int n = (int)sysconf(_SC_NPROCESSORS_CONF), i, count = 0;
@@ -141,9 +144,32 @@ static void keep_to_fast_cores(void) {
         }
     }
     sFastCores = set;
+    sFastCount = count;
+    sTopKhz = top;
     sHaveFastCores = 1;
-    if (sched_setaffinity(0, sizeof(set), &set) == 0)
-        fprintf(stderr, "PokePark: game thread on the %d fastest cores (%ld MHz)\n", count, top / 1000);
+}
+
+static pthread_once_t sFindCores = PTHREAD_ONCE_INIT;
+
+static void keep_to_fast_cores(void) {
+    pthread_once(&sFindCores, find_fast_cores);
+    if (sHaveFastCores && sched_setaffinity(0, sizeof(sFastCores), &sFastCores) == 0)
+        fprintf(stderr, "PokePark: game thread on the %d fastest cores (%ld MHz)\n", sFastCount, sTopKhz / 1000);
+}
+
+/* For a thread the game's started: threads are kept to the cores of the
+ * one that starts them, and the game's thread needs its core to itself. */
+void android_leave_fast_cores(void) {
+    cpu_set_t set;
+    int n = (int)sysconf(_SC_NPROCESSORS_CONF), i, count = 0;
+    pthread_once(&sFindCores, find_fast_cores);
+    CPU_ZERO(&set);
+    for (i = 0; i < n && i < CPU_SETSIZE; i++) {
+        if (sHaveFastCores && CPU_ISSET(i, &sFastCores)) continue;
+        CPU_SET(i, &set);
+        count++;
+    }
+    if (count) sched_setaffinity(0, sizeof(set), &set);
 }
 
 static void start_hints(void) {
@@ -166,6 +192,21 @@ static void start_hints(void) {
  * since the last one, less the time spent waiting for events. */
 void android_frame_done(void) {
     extern uint64_t g_wait_ticks; /* hle_irq.c */
+#ifdef RECOMP_PROFILE
+    /* build.py --android --pgo-train: the profile so far written out every
+     * ten seconds, as the app is only ever stopped from outside. */
+    {
+        extern int __llvm_profile_write_file(void);
+        extern void __llvm_profile_set_filename(const char*);
+        static char path[300];
+        static unsigned n;
+        if (!n) {
+            snprintf(path, sizeof(path), "%s/pokepark.profraw", g_android_app->activity->internalDataPath);
+            __llvm_profile_set_filename(path);
+        }
+        if (++n % 600 == 0) __llvm_profile_write_file();
+    }
+#endif
     static int started;
     static uint64_t last, lastWait;
     static unsigned frames;

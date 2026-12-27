@@ -96,6 +96,21 @@ static void host_backtrace(const CONTEXT* fault) {
     }
 }
 
+/* The log's file (gpu_fatal and closing_box name it), or NULL when stderr
+ * goes to a terminal or wherever it was sent. */
+const char* g_log_path;
+
+/* A crash told to the player, rather than the window just going: in
+ * starts that log to a file, so not in test runs. */
+static void closing_box(void) {
+    static volatile LONG told;
+    char text[MAX_PATH + 200];
+    if (!g_log_path || InterlockedExchange(&told, 1)) return;
+    snprintf(text, sizeof(text), "PokePark ran into an error and has to close.\n\nWhat happened is in %s, to send with "
+             "a report.", g_log_path);
+    MessageBoxA(NULL, text, "PokePark", MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST);
+}
+
 static LONG CALLBACK on_fault(EXCEPTION_POINTERS* info) {
     EXCEPTION_RECORD* r = info->ExceptionRecord;
     if (r->ExceptionCode == EXCEPTION_SINGLE_STEP && gWatchPage) {
@@ -148,6 +163,7 @@ static LONG CALLBACK on_fault(EXCEPTION_POINTERS* info) {
         }
         ppc_dump_trace();
         fflush(stderr);
+        closing_box();
         ExitProcess(3);
     }
     return EXCEPTION_CONTINUE_SEARCH;
@@ -182,6 +198,7 @@ static LONG WINAPI on_unhandled(EXCEPTION_POINTERS* info) {
             fprintf(stderr, "boot: wrote %s\n", getenv("RECOMP_MINIDUMP"));
         }
     }
+    closing_box();
     ExitProcess(3);
 }
 
@@ -608,6 +625,26 @@ static void start_profiler(int after) {
 }
 #endif
 
+#ifdef _WIN32
+/* The log, of a start with no terminal to print it: log.txt beside the
+ * program, the last start's kept as log_previous.txt, so a report of a
+ * crash can have it even after starting again. */
+static void log_to_file(void) {
+    static char path[MAX_PATH];
+    char last[MAX_PATH];
+    char* slash;
+    DWORD n = GetModuleFileNameA(NULL, path, sizeof(path));
+    if (!n || n >= sizeof(path) - 24 || !(slash = strrchr(path, '\\'))) return;
+    *slash = '\0';
+    snprintf(last, sizeof(last), "%s\\log_previous.txt", path);
+    strcpy(slash, "\\log.txt");
+    MoveFileExA(path, last, MOVEFILE_REPLACE_EXISTING);
+    if (!freopen(path, "w", stderr)) return;
+    setvbuf(stderr, NULL, _IONBF, 0);
+    g_log_path = path;
+}
+#endif
+
 int main(int argc, char** argv) {
     ppc_t* c;
     uint32_t entry;
@@ -634,7 +671,11 @@ int main(int argc, char** argv) {
         {
             /* A console of our own (not a terminal's): close it. */
             DWORD pid;
-            if (GetConsoleProcessList(&pid, 1) == 1) FreeConsole();
+            if (GetConsoleProcessList(&pid, 1) == 1) {
+                int terminal = GetFileType(GetStdHandle(STD_ERROR_HANDLE)) == FILE_TYPE_CHAR;
+                FreeConsole();
+                if (terminal) log_to_file();
+            }
         }
 #endif
     }
