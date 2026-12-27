@@ -16,7 +16,8 @@
  * title is the start menu's scene with its looping background movie. In
  * the park, the story's scenes are shot by cameras of their own (the
  * camera manager's in use, hle_camera_kind: UnkCamera3 and UnkCamera4 in
- * the symbols), where playing is CameraPlayer's, or first person's.
+ * the symbols), where playing is CameraPlayer's, or first person's; a
+ * talk by UnkCamera1.
  *
  * RECOMP_TOUCH_LOG=1 logs the parts and what's read, as they change. */
 #include <stdio.h>
@@ -41,6 +42,7 @@ static int sYesNoAt;    /* in this frame */
 enum { SCENE_PARK = 0, SCENE_START_MENU = 2 }; /* hle_game.c's */
 #define CAMERA3_VTABLE 0x80315ED0u /* nsDelhi::nsCamera::UnkCamera3::__vt */
 #define CAMERA4_VTABLE 0x80315F90u /* UnkCamera4 */
+#define CAMERA1_VTABLE 0x80316E10u /* UnkCamera1: facing someone talked to */
 
 static int log_on(void) {
     static int on = -1;
@@ -135,7 +137,11 @@ void hle_touch_state_frame(void) {
     else if (hle_scene() == SCENE_START_MENU && sMenuSeen && hle_start_menu_busy())
         mode = HLE_TOUCH_MENU, sMenuSeen = sFrame;
     else if (hle_scene() == SCENE_START_MENU && sMenuSeen && sFrame - sMenuSeen < 60) mode = HLE_TOUCH_MENU;
-    else if (hle_scene() == SCENE_PARK && (hle_camera_kind() == CAMERA3_VTABLE || hle_camera_kind() == CAMERA4_VTABLE))
+    /* A talk, between its messages and Yes/Nos too (the window closes a
+     * moment before a Yes/No, and after one's answered), counts as a
+     * scene: the controls stay hidden till it's over. */
+    else if (hle_scene() == SCENE_PARK && (hle_camera_kind() == CAMERA3_VTABLE || hle_camera_kind() == CAMERA4_VTABLE ||
+                                           hle_camera_kind() == CAMERA1_VTABLE))
         mode = HLE_TOUCH_CUTSCENE;
     else mode = HLE_TOUCH_PLAY;
     /* Taken once it has held a tenth of a second: a movie's frames can be
