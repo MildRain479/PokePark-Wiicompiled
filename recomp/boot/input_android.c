@@ -35,6 +35,7 @@
 
 #include "host_input.h"
 #include "host_settings.h"
+#include "gyro_sh5001.h"
 #include "motion.h"
 #include "translate.h"
 
@@ -660,6 +661,9 @@ static int read_pad(int chan, uint32_t* held) {
     return 1;
 }
 
+static int sSensorsOn; /* the motion sensors, below */
+static void motion_note(char kind, float x, float y, float z);
+
 static void read_sticks(float* lx, float* ly, float* rx, float* ry) {
     *lx = *ly = *rx = *ry = 0;
     if (menu_is_open()) return;
@@ -667,6 +671,7 @@ static void read_sticks(float* lx, float* ly, float* rx, float* ry) {
     *ly = -stick_axis(sAxis[1]);
     *rx = stick_axis(sAxis[2]);
     *ry = -stick_axis(sAxis[3]);
+    if (sSensorsOn && (*rx != 0 || *ry != 0)) motion_note('s', *rx, *ry, 0);
     if (*lx == 0 && *ly == 0) {
         *lx = sStickX;
         *ly = sStickY;
@@ -699,10 +704,11 @@ static void read_pointer(float* dx, float* dy) {
     *dx = sPtrX * g_settings.mouse_sensitivity;
     *dy = sPtrY * g_settings.mouse_sensitivity;
     sPtrX = sPtrY = 0;
+    if (sSensorsOn && (*dx != 0 || *dy != 0)) motion_note('t', *dx, *dy, 0);
 }
 
 /* Rumble: the vibrator of the controller pressed last (InputDevice's),
- * or else the handheld's own, through Java on the game thread. Each buzz
+ * or else the handheld's own, through Java (java_call). Each buzz
  * lasts RUMBLE_MS unless sent again, which it is every RESEND_MS while the
  * game keeps the motor on (at each pad read), so a lost "off" can't leave
  * it going. */
@@ -718,11 +724,61 @@ static int32_t sVibratorDevice = -2; /* the device it is for (-1: the handheld's
 static int sRumbleOn;
 static double sRumbleSent, sPreviewEnd;
 
-static JNIEnv* jni(void) {
+/* Java, for the game thread. The game runs on fiber stacks (hle_thread.c),
+ * which the Java VM takes for an overflowed stack: about half of the calls
+ * made from there failed with a StackOverflowError (logged 2026-12-27).
+ * So they are made on a thread of their own, and waited for. */
+static struct {
+    pthread_mutex_t lock;
+    pthread_cond_t cond;
+    int started;
+    int (*fn)(JNIEnv* env, int arg); /* the call to make, or NULL: none */
+    int arg, result;
+} sJava = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, NULL, 0, 0};
+
+static void* java_thread(void* vm) {
     JNIEnv* env;
-    if (!g_android_app || (*g_android_app->activity->vm)->AttachCurrentThread(g_android_app->activity->vm, &env, NULL))
-        return NULL;
-    return env;
+    int ok = (*(JavaVM*)vm)->AttachCurrentThreadAsDaemon((JavaVM*)vm, &env, NULL) == JNI_OK;
+    pthread_mutex_lock(&sJava.lock);
+    for (;;) {
+        while (!sJava.fn) pthread_cond_wait(&sJava.cond, &sJava.lock);
+        sJava.result = -1;
+        if (ok && !(*env)->PushLocalFrame(env, 32)) {
+            sJava.result = sJava.fn(env, sJava.arg);
+            if ((*env)->ExceptionCheck(env)) {
+                (*env)->ExceptionClear(env);
+                sJava.result = -1;
+            }
+            (*env)->PopLocalFrame(env, NULL);
+        }
+        sJava.fn = NULL;
+        pthread_cond_broadcast(&sJava.cond);
+    }
+    return NULL;
+}
+
+/* fn(env, arg) on that thread: its result, or -1 if it couldn't be done.
+ * Only the game thread asks. */
+static int java_call(int (*fn)(JNIEnv* env, int arg), int arg) {
+    int r;
+    if (!g_android_app) return -1;
+    pthread_mutex_lock(&sJava.lock);
+    if (!sJava.started) {
+        pthread_t t;
+        if (pthread_create(&t, NULL, java_thread, g_android_app->activity->vm)) {
+            pthread_mutex_unlock(&sJava.lock);
+            return -1;
+        }
+        pthread_detach(t);
+        sJava.started = 1;
+    }
+    sJava.arg = arg;
+    sJava.fn = fn;
+    pthread_cond_broadcast(&sJava.cond);
+    while (sJava.fn) pthread_cond_wait(&sJava.cond, &sJava.lock);
+    r = sJava.result;
+    pthread_mutex_unlock(&sJava.lock);
+    return r;
 }
 
 static int jni_failed(JNIEnv* env) {
@@ -762,12 +818,11 @@ static jobject vibrator(JNIEnv* env) {
 }
 
 /* A buzz of ms at the rumble setting's strength, or 0: stopped. */
-static void vibrate(int ms) {
+static int vibrate_java(JNIEnv* env, int ms) {
     static const int kAmplitude[4] = {0, 80, 160, 255};
-    JNIEnv* env = jni();
-    jobject v;
+    jobject v = vibrator(env);
     jclass vc, ec;
-    if (!env || !(v = vibrator(env))) return;
+    if (!v) return -1;
     vc = (*env)->FindClass(env, "android/os/Vibrator");
     if (ms <= 0 || !g_settings.rumble) {
         (*env)->CallVoidMethod(env, v, (*env)->GetMethodID(env, vc, "cancel", "()V"));
@@ -798,8 +853,10 @@ static void vibrate(int ms) {
         else if (effect)
             (*env)->CallVoidMethod(env, v, (*env)->GetMethodID(env, vc, "vibrate", "(Landroid/os/VibrationEffect;)V"), effect);
     }
-    jni_failed(env);
+    return jni_failed(env) ? -1 : 0;
 }
+
+static void vibrate(int ms) { java_call(vibrate_java, ms); }
 
 static void rumble(int chan, int on) {
     if (chan != 0 || on == sRumbleOn) return;
@@ -838,7 +895,7 @@ extern struct android_app* g_android_app; /* window_android.c */
 static ASensorManager* sSensorManager;
 static const ASensor *sAccel, *sGyro;
 static ASensorEventQueue* sSensorQueue;
-static int sSensorsOn, sRotation;
+static int sRotation;
 
 static void sensors_find(void) {
     static int tried;
@@ -851,23 +908,13 @@ static void sensors_find(void) {
 }
 
 /* A device's USB vendor (InputDevice.getVendorId), or 0. */
-static int device_vendor(int32_t id) {
-    JNIEnv* env;
-    jclass cls;
+static int device_vendor(JNIEnv* env, int id) {
+    jclass cls = (*env)->FindClass(env, "android/view/InputDevice");
     jobject dev;
-    int v = 0;
-    if (!g_android_app || (*g_android_app->activity->vm)->AttachCurrentThread(g_android_app->activity->vm, &env, NULL))
-        return 0;
-    cls = (*env)->FindClass(env, "android/view/InputDevice");
-    if (cls) {
-        dev = (*env)->CallStaticObjectMethod(env, cls, (*env)->GetStaticMethodID(env, cls, "getDevice", "(I)Landroid/view/InputDevice;"), id);
-        if (dev) v = (*env)->CallIntMethod(env, dev, (*env)->GetMethodID(env, cls, "getVendorId", "()I"));
-    }
-    if ((*env)->ExceptionCheck(env)) {
-        (*env)->ExceptionClear(env);
-        v = 0;
-    }
-    return v;
+    if (!cls) return 0;
+    dev = (*env)->CallStaticObjectMethod(env, cls, (*env)->GetStaticMethodID(env, cls, "getDevice", "(I)Landroid/view/InputDevice;"), id);
+    if (!dev || (*env)->ExceptionCheck(env)) return 0;
+    return (*env)->CallIntMethod(env, dev, (*env)->GetMethodID(env, cls, "getVendorId", "()I"));
 }
 
 int input_pad_family(void) {
@@ -875,7 +922,7 @@ int input_pad_family(void) {
     static int family = PAD_ICONS_XBOX;
     int32_t id = sPadDevice;
     if (id != known) {
-        int v = id >= 0 ? device_vendor(id) : 0;
+        int v = id >= 0 ? java_call(device_vendor, id) : 0;
         family = v == 0x054C ? PAD_ICONS_PLAYSTATION : v == 0x057E ? PAD_ICONS_NINTENDO : PAD_ICONS_XBOX;
         known = id;
     }
@@ -888,31 +935,19 @@ int input_has_gyro(void) {
 }
 
 /* The screen's turn from the device's own way up (Surface.ROTATION_*):
- * the sensors' axes are the device's. */
-static int display_rotation(void) {
-    JNIEnv* env;
-    jobject act;
-    jclass cls;
-    jobject wm, display;
-    int r = 0;
-    if (!g_android_app || (*g_android_app->activity->vm)->AttachCurrentThread(g_android_app->activity->vm, &env, NULL))
-        return 0;
-    act = g_android_app->activity->clazz;
-    cls = (*env)->GetObjectClass(env, act);
-    wm = (*env)->CallObjectMethod(env, act, (*env)->GetMethodID(env, cls, "getWindowManager", "()Landroid/view/WindowManager;"));
-    if (wm) {
-        jclass wmc = (*env)->GetObjectClass(env, wm);
-        display = (*env)->CallObjectMethod(env, wm, (*env)->GetMethodID(env, wmc, "getDefaultDisplay", "()Landroid/view/Display;"));
-        if (display) {
-            jclass dc = (*env)->GetObjectClass(env, display);
-            r = (*env)->CallIntMethod(env, display, (*env)->GetMethodID(env, dc, "getRotation", "()I"));
-        }
-    }
-    if ((*env)->ExceptionCheck(env)) {
-        (*env)->ExceptionClear(env);
-        r = 0;
-    }
-    return r & 3;
+ * the sensors' axes are the device's. By java_call: -1 if it can't be told. */
+static int display_rotation(JNIEnv* env, int unused) {
+    jobject act = g_android_app->activity->clazz;
+    jclass cls = (*env)->GetObjectClass(env, act);
+    jobject wm = (*env)->CallObjectMethod(env, act, (*env)->GetMethodID(env, cls, "getWindowManager", "()Landroid/view/WindowManager;"));
+    jobject display;
+    (void)unused;
+    if (!wm || (*env)->ExceptionCheck(env)) return -1;
+    cls = (*env)->GetObjectClass(env, wm);
+    display = (*env)->CallObjectMethod(env, wm, (*env)->GetMethodID(env, cls, "getDefaultDisplay", "()Landroid/view/Display;"));
+    if (!display || (*env)->ExceptionCheck(env)) return -1;
+    cls = (*env)->GetObjectClass(env, display);
+    return (*env)->CallIntMethod(env, display, (*env)->GetMethodID(env, cls, "getRotation", "()I")) & 3;
 }
 
 /* A sensor's reading, in the device's axes, in the controller's (motion.h):
@@ -930,26 +965,73 @@ static void device_to_pad(const float d[3], float out[3]) {
     out[2] = -sy;
 }
 
-/* Quarter turns from the display's axes to the sensors', for handhelds
- * whose sensors sit turned from their screen. The AYN Thor's sit in its
- * lower half, a quarter turn round: there, tilting it left and right
- * read as tilting it forward and back (logged 2026-11-22), and steering by
- * tilt stayed hard over to one side. */
-static int sensors_turn(void) {
-    static const struct {
-        const char* model;
-        int turn;
-    } kTurned[] = {{"AYN Thor", 1}};
+/* RECOMP_MOTION_LOG=1: the sensors' readings in the device's axes, and as
+ * the controller's, four times a second, for finding how a handheld's
+ * sensors sit. */
+static void motion_log(int type, const float d[3], const float v[3], double now) {
+    static int on = -1;
+    static double next[2];
+    static float turned[2][3];
+    int k = type == ASENSOR_TYPE_GYROSCOPE;
+    if (on < 0) {
+        const char* e = getenv("RECOMP_MOTION_LOG");
+        on = e && *e == '1';
+    }
+    if (!on) return;
+    if (k) {
+        int i;
+        for (i = 0; i < 3; i++) turned[1][i] += fabsf(d[i]) * 0.005f;
+    }
+    if (now < next[k]) return;
+    next[k] = now + 0.25;
+    if (k) {
+        fprintf(stderr, "motion: gyro device %+.2f %+.2f %+.2f pad %+.2f %+.2f %+.2f, turned %.2f %.2f %.2f (rotation %d)\n",
+                d[0], d[1], d[2], v[0], v[1], v[2], turned[1][0], turned[1][1], turned[1][2], sRotation);
+        turned[1][0] = turned[1][1] = turned[1][2] = 0;
+    } else {
+        fprintf(stderr, "motion: accel device %+.2f %+.2f %+.2f pad %+.2f %+.2f %+.2f\n", d[0], d[1], d[2], v[0],
+                v[1], v[2]);
+    }
+}
+
+/* RECOMP_MOTION_RECORD=<file>: every reading, for playing a hand's own
+ * movements back through motion.h: a or g, the time in ns, and the reading
+ * as the sensor gave it, in the device's axes. At most about 20 minutes. */
+static void motion_record(char kind, int64_t at, const float v[3]) {
+    static FILE* f;
+    static int tried, left = 400000;
+    if (!tried) {
+        const char* e = getenv("RECOMP_MOTION_RECORD");
+        tried = 1;
+        if (e && *e) f = fopen(e, "w");
+    }
+    if (!f || left <= 0) return;
+    fprintf(f, "%c %lld %.4f %.4f %.4f\n", kind, (long long)at, v[0], v[1], v[2]);
+    if (--left % 300 == 0) fflush(f);
+}
+
+/* And what else the pointer goes by: r, a display turn other than the one
+ * gone by (or -1: not told), and that one; y, the turning as the game took
+ * it, and whether there was any; s, the right stick; t, the touch or mouse. */
+static void motion_note(char kind, float x, float y, float z) {
+    float v[3] = {x, y, z};
+    motion_record(kind, (int64_t)(now_seconds() * 1e9), v);
+}
+
+/* Whether it is the gyroscope whose driver spoils it (gyro_sh5001.h): known
+ * on the AYN Thor. RECOMP_GYRO_FIX=0 leaves it as it is, 1 has it so on any. */
+static int gyro_spoiled(void) {
     char model[PROP_VALUE_MAX] = "";
-    int i;
+    const char *name = ASensor_getName(sGyro), *e = getenv("RECOMP_GYRO_FIX");
+    if (e && *e) return *e == '1';
     __system_property_get("ro.product.model", model);
-    for (i = 0; i < (int)(sizeof(kTurned) / sizeof(kTurned[0])); i++)
-        if (!strcmp(model, kTurned[i].model)) return kTurned[i].turn;
-    return 0;
+    return name && !strncmp(name, "sh5001", 6) && strstr(model, "Thor");
 }
 
 static void sensors_poll(void) {
     static int64_t lastAccel, lastGyro;
+    static int spoiled;
+    static double nextTurn;
     double now = now_seconds();
     int want = motion_wanted(now) && input_has_gyro();
     ASensorEvent ev[16];
@@ -962,7 +1044,17 @@ static void sensors_poll(void) {
     }
     if (want != sSensorsOn && sSensorQueue) {
         if (want) {
-            sRotation = (display_rotation() + sensors_turn()) & 3;
+            /* The display's turn alone. The AYN Thor's sensors sit as its
+             * screen does: logged 2026-11-23, tipping it forward turned it
+             * round the device's y and its rest read upright with the
+             * display's turn, but a quarter turn more had that read as
+             * rolling, and tilt steering lean hard to one side. */
+            int turn = java_call(display_rotation, 0);
+            if (turn >= 0) sRotation = turn;
+            nextTurn = now + 0.5;
+            motion_note('r', (float)turn, 0, 0);
+            spoiled = gyro_spoiled();
+            sh5001_start();
             ASensorEventQueue_registerSensor(sSensorQueue, sAccel, 10000, 0);
             ASensorEventQueue_registerSensor(sSensorQueue, sGyro, 5000, 0);
             lastAccel = lastGyro = 0;
@@ -974,10 +1066,28 @@ static void sensors_poll(void) {
         sSensorsOn = want;
     }
     if (!sSensorsOn) return;
+    if (now >= nextTurn) {
+        /* Asked again while on: just as the game comes up, the display can
+         * still be the other way (a round recorded 2026-12-26 began so). */
+        int turn = java_call(display_rotation, 0);
+        nextTurn = now + 0.5;
+        if (turn != sRotation) motion_note('r', (float)turn, (float)sRotation, 0);
+        if (turn >= 0 && turn != sRotation) {
+            sRotation = turn;
+            motion_off();
+        }
+    }
     while ((n = ASensorEventQueue_getEvents(sSensorQueue, ev, 16)) > 0) {
         for (i = 0; i < n; i++) {
             float v[3];
-            device_to_pad(ev[i].data, v);
+            float d[3] = {ev[i].data[0], ev[i].data[1], ev[i].data[2]};
+            if (ev[i].type == ASENSOR_TYPE_GYROSCOPE && spoiled) {
+                if (lastGyro && ev[i].timestamp - lastGyro > 25000000) sh5001_start();
+                sh5001_fix(d);
+            }
+            device_to_pad(d, v);
+            motion_log(ev[i].type, ev[i].data, v, now);
+            motion_record(ev[i].type == ASENSOR_TYPE_GYROSCOPE ? 'g' : 'a', ev[i].timestamp, ev[i].data);
             if (ev[i].type == ASENSOR_TYPE_ACCELEROMETER) {
                 motion_accel(v, lastAccel ? (ev[i].timestamp - lastAccel) * 1e-9f : 0, now);
                 lastAccel = ev[i].timestamp;
@@ -989,7 +1099,11 @@ static void sensors_poll(void) {
     }
 }
 
-static int read_gyro(float* yaw, float* pitch) { return motion_gyro_read(yaw, pitch, now_seconds()); }
+static int read_gyro(float* yaw, float* pitch) {
+    int on = motion_gyro_read(yaw, pitch, now_seconds());
+    if (sSensorsOn) motion_note('y', *yaw, *pitch, (float)on);
+    return on;
+}
 static int read_tilt(float* roll, float* pitch) { return motion_tilt_read(roll, pitch, now_seconds()); }
 
 static int script_input(uint32_t held) { return options_script(held) || menu_is_open(); }
@@ -1229,8 +1343,14 @@ const uint32_t* menu_draw(int w, int h) {
     /* The controls while the game can be played; hidden on the title, in
      * the story's scenes, while a message waits to be read (a touch
      * anywhere goes on) or a Yes/No to be answered (Yes or No touched),
-     * and a Skip in their place in a movie. */
-    int show = touching && g_settings.touch_controls && mode == HLE_TOUCH_PLAY;
+     * and a Skip in their place in a movie. A message closes for a
+     * quarter of a second before its Yes/No opens: the controls stay
+     * hidden half a second after one, not to flicker. */
+    static int64_t talked;
+    int64_t now = now_ms();
+    int show;
+    if (mode == HLE_TOUCH_MESSAGE || mode == HLE_TOUCH_YES_NO) talked = now;
+    show = touching && g_settings.touch_controls && mode == HLE_TOUCH_PLAY && now - talked > 500;
     int skip = touching && mode == HLE_TOUCH_MOVIE, hint = touching && mode == HLE_TOUCH_TITLE;
     unsigned base = 2166136261u;
     /* What's under the controls, and where: all of it redrawn only when

@@ -228,6 +228,7 @@ static void test_sprintf() {
 // recomp/patches/example_hook.c wraps the game's strlen. sprintf's "%s"
 // calls it directly, so a working hook sees that call.
 #include "../boot/disc_verify.h"
+#include "../boot/gyro_sh5001.h"
 
 extern "C" unsigned g_strlen_calls;
 
@@ -655,6 +656,61 @@ static void test_wii_save() {
     printf("Wii save: a data.bin read and put in place\n");
 }
 
+// The AYN Thor's gyroscope as its driver gives it (gyro_sh5001.h), swung to
+// and fro with rests between, ending as it began.
+static void test_gyro() {
+    const double rest[3] = {70.3, -3.6, 10.2};
+    double taken[3] = {60, 4, 12.5}, seen[3][30], given[3] = {0}, put[3] = {0}, turned[3] = {0};
+    int n = 0;
+    const double dt = 0.005;
+    sh5001_start();
+    for (int k = 0; k < 16000; k++) {
+        double t = k * dt, in = fmod(t, 2.0), raw[3];
+        float v[3];
+        bool fast = false;
+        for (int i = 0; i < 3; i++) {
+            // There in half a second, back slower, then about still.
+            double way = (i == 0 ? 25 : 12) * (int(t / 2) % 3 == i ? -1 : 1), rate = 8 * sin(t * (5 + i)) / 16;
+            if (in < 0.5) rate += way * 4 * sin(in / 0.5 * 3.14159265);
+            else if (in < 1.5) rate -= way * 2 * sin((in - 0.5) * 3.14159265);
+            turned[i] += rate * dt;
+            raw[i] = floor(rate / (2000.0 / 32768) + rest[i] + 0.5);
+            if (fabs(raw[i]) > 200) fast = true;
+            seen[i][n] = raw[i];
+        }
+        if (fast) n = 0;
+        else if (++n == 30) {
+            double mean[3], vary = 0;
+            for (int i = 0; i < 3; i++) {
+                mean[i] = 0;
+                for (double s : seen[i]) mean[i] += s / 30;
+                vary = std::max(vary, *std::max_element(seen[i], seen[i] + 30) - *std::min_element(seen[i], seen[i] + 30));
+            }
+            for (int i = 0; i < 3 && vary < 90; i++) taken[i] = floor(mean[i] * 8 + 0.5) / 8;
+            n = 0;
+        }
+        for (int i = 0; i < 3; i++) {
+            v[i] = (float)((raw[i] - (fast ? 0 : taken[i])) * GYRO_STEP);
+            given[i] += v[i] * dt * 180 / 3.14159265;
+        }
+        sh5001_fix(v);
+        for (int i = 0; i < 3; i++) put[i] += v[i] * dt * 180 / 3.14159265;
+    }
+    check(fabs(given[0] - turned[0]) > 30, "gyro", "the driver's readings end only %.1f degrees off", given[0] - turned[0]);
+    for (int i = 0; i < 3; i++)
+        check(fabs(put[i] - turned[i]) < 8, "gyro", "axis %d ends %.1f degrees off", i, put[i] - turned[i]);
+    printf("gyro: 80 s of turns end %.1f degrees off, %.1f put right\n", given[0] - turned[0], put[0] - turned[0]);
+    // Another driver's readings are left alone.
+    int changed = 0;
+    sh5001_start();
+    for (int k = 0; k < 2000; k++) {
+        float a = (float)(sin(k * 0.013) * 1.3), v[3] = {a, a * 0.7f, -a};
+        sh5001_fix(v);
+        if (k > 1000 && v[0] != a) changed++;
+    }
+    check(!changed, "gyro", "another driver's readings changed (%d)", changed);
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: %s <main.dol>\n", argv[0]);
@@ -681,6 +737,8 @@ int main(int argc, char** argv) {
     test_math();
     test_sd();
     test_wii_save();
+
+    test_gyro();
 
     printf("%d checks, %d failures\n", gChecks, gFailures);
     return gFailures ? 1 : 0;

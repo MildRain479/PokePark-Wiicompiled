@@ -125,11 +125,18 @@ static const struct {
  * the time it was wanted. */
 #define POINTER_X_SCREEN 1.0f
 #define POINTER_Y_LIMIT (182.0f / 226.0f)
+/* Gyro aiming: how much further it is followed past those limits (30
+ * degrees), so that turning too far and back leaves the middle where it
+ * was; past that the middle comes along. Not in a game that is steered
+ * too (Rayquaza's), whose pointer is hidden until the end. */
+#define POINTER_GYRO_OVER 1.5f
 
 static int flip(const char* env, const char* what) {
     const char* e = getenv(env);
     return e && strstr(e, what) != NULL;
 }
+
+static float clamp_to(float v, float most) { return v > most ? most : v < -most ? -most : v; }
 
 static float clamp1(float v) { return v > 1 ? 1 : v < -1 ? -1 : v; }
 
@@ -195,6 +202,7 @@ int hle_motion(uint32_t held, uint32_t report, int16_t acc[3], int16_t dots[4][2
     static uint32_t lastTilt;      /* the report it was last read at */
     static uint32_t tiltFrom;      /* the report it came at (after none) */
     static int pointerAt;          /* the minigame the pointer was centred for */
+    float seenX, seenY;            /* the pointer, within its limits */
     int at = hle_minigame(), i, use = -1, hold = HOLD_SIDEWAYS, swing, tilt = 0;
     float lx = 0, ly = 0, rx = 0, ry = 0, x, y, z, wantSteer = 0, wantPitch = 0, roll = 0, tiltPitch = 0;
     if (!at) return 0;
@@ -322,6 +330,10 @@ int hle_motion(uint32_t held, uint32_t report, int16_t acc[3], int16_t dots[4][2
     {
         static int env = -1;
         static float ex, ey, ep;
+        /* Rotom's game turns its view past the sides; one that is steered
+         * too (Rayquaza's) doesn't. */
+        const float xl = (use & USE_STEER) ? POINTER_X_SCREEN : POINTER_X_LIMIT;
+        const float over = (use & USE_STEER) ? 0 : POINTER_GYRO_OVER;
         float dx = 0, dy = 0;
         if (env < 0) {
             /* RECOMP_POINTER_STICK=<x>,<y>[,<seconds>]: the right stick held
@@ -344,26 +356,26 @@ int hle_motion(uint32_t held, uint32_t report, int16_t acc[3], int16_t dots[4][2
         {
             float gyaw, gpitch;
             if (g_host_gyro_read && g_host_gyro_read(&gyaw, &gpitch)) {
-                px += gyaw * POINTER_PER_RADIAN;
-                py += gpitch * POINTER_PER_RADIAN;
+                px = clamp_to(px + gyaw * POINTER_PER_RADIAN, xl + over);
+                py = clamp_to(py + gpitch * POINTER_PER_RADIAN, POINTER_Y_LIMIT + over);
             }
         }
+        /* The stick and the mouse move it from where it is seen. */
+        if (rx != 0 || dx != 0) px = clamp_to(px, xl);
+        if (ry != 0 || dy != 0) py = clamp_to(py, POINTER_Y_LIMIT);
         px += dx * POINTER_PER_PIXEL + rx * fabsf(rx) * POINTER_PER_STICK_SECOND / 200.0f;
         py += -dy * POINTER_PER_PIXEL + ry * fabsf(ry) * POINTER_PER_STICK_SECOND / 200.0f;
-        {
-            /* Rotom's game turns its view past the sides; one that is
-             * steered too (Rayquaza's) doesn't. */
-            float xl = (use & USE_STEER) ? POINTER_X_SCREEN : POINTER_X_LIMIT;
-            px = px > xl ? xl : px < -xl ? -xl : px;
-            py = py > POINTER_Y_LIMIT ? POINTER_Y_LIMIT : py < -POINTER_Y_LIMIT ? -POINTER_Y_LIMIT : py;
-        }
+        if (rx != 0 || dx != 0) px = clamp_to(px, xl);
+        if (ry != 0 || dy != 0) py = clamp_to(py, POINTER_Y_LIMIT);
+        seenX = clamp_to(px, xl);
+        seenY = clamp_to(py, POINTER_Y_LIMIT);
     }
     {
-        float yUp = flip("RECOMP_POINTER_FLIP", "y") ? -py : py;
+        float yUp = flip("RECOMP_POINTER_FLIP", "y") ? -seenY : seenY;
         /* Measured against KPAD's pointer (pos, -1 to 1, y down): x moves
          * 1/225 of the view per pixel; y 1/182, and with the sensor bar
          * below the screen (SYSCONF) the middle is 102 pixels lower. */
-        int mx = (int)(512 - px * 225), my = (int)(486 + yUp * 226);
+        int mx = (int)(512 - seenX * 225), my = (int)(486 + yUp * 226);
         dots[0][0] = (int16_t)(mx - DOT_SPREAD);
         dots[0][1] = (int16_t)my;
         dots[1][0] = (int16_t)(mx + DOT_SPREAD);
